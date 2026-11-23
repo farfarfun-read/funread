@@ -63,6 +63,20 @@ class ReaderBase(DeclarativeBase):
     """
 
 
+#: 当前阅读端 schema 版本号，配合 `ReaderSchemaVersion` 追踪迁移历史。
+READER_SCHEMA_VERSION = 2
+
+
+class ReaderSchemaVersion(ReaderBase):
+    """阅读端 schema 迁移版本记录，取代纯靠反射猜测历史状态。"""
+
+    __tablename__ = "reader_schema_version"
+
+    version: Mapped[int] = mapped_column(Integer, primary_key=True)
+    description: Mapped[str] = mapped_column(String(255), nullable=False, default="")
+    applied_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+
+
 class ReaderSourcePref(ReaderBase):
     """一个源在阅读端的可用性与排序权重。
 
@@ -377,6 +391,21 @@ def _migrate_user_scope(engine) -> None:
         logger.info(f"{name} 已补上 user_id 列，{before} 行归到 user {LOCAL_USER_ID}")
 
 
+def _record_schema_version(engine) -> None:
+    """记录当前已落地的 schema 版本（幂等）。"""
+    factory = sessionmaker(bind=engine, expire_on_commit=False)
+    with factory() as session:
+        existing = session.get(ReaderSchemaVersion, READER_SCHEMA_VERSION)
+        if existing is None:
+            session.add(
+                ReaderSchemaVersion(
+                    version=READER_SCHEMA_VERSION,
+                    description="user_scope + added columns + pool sql pushdown",
+                )
+            )
+            session.commit()
+
+
 def init_reader_db(database_url: Optional[str] = None) -> None:
     with _DB_INIT_LOCK:
         engine = _get_engine(database_url)
@@ -388,6 +417,7 @@ def init_reader_db(database_url: Optional[str] = None) -> None:
         _migrate_user_scope(engine)
         _migrate_added_columns(engine)
         ReaderBase.metadata.create_all(engine)
+        _record_schema_version(engine)
         _INITIALIZED_DATABASES.add(key)
 
 
@@ -552,6 +582,169 @@ def list_source_prefs(
         if limit is not None:
             stmt = stmt.limit(int(limit))
         return list(session.execute(stmt).scalars().all())
+
+
+def summarize_source_prefs(
+    source_type: str = "book",
+    database_url: Optional[str] = None,
+) -> Dict[str, int]:
+    """单条 SQL 聚合查询候选源池汇总，避免全表加载进 Python 内存计数。"""
+    session_factory = get_session_factory(database_url)
+    with session_factory() as session:
+        row = session.execute(
+            select(
+                func.count().label("total"),
+                func.sum(case((ReaderSourcePref.enabled.is_(True), 1), else_=0)).label("enabled"),
+                func.sum(case((ReaderSourcePref.is_complete.is_(True), 1), else_=0)).label(
+                    "complete"
+                ),
+                func.sum(case((ReaderSourcePref.needs_js.is_(True), 1), else_=0)).label("needs_js"),
+                func.sum(case((ReaderSourcePref.has_explore.is_(True), 1), else_=0)).label(
+                    "has_explore"
+                ),
+                func.sum(case((ReaderSourcePref.last_ok_at.is_not(None), 1), else_=0)).label(
+                    "proven"
+                ),
+                func.sum(case((ReaderSourcePref.fail_count > 0, 1), else_=0)).label("failing"),
+                func.sum(
+                    case(
+                        (
+                            (ReaderSourcePref.last_test_ok.is_(False))
+                            & (ReaderSourcePref.enabled.is_(True)),
+                            1,
+                        ),
+                        else_=0,
+                    )
+                ).label("last_test_failed_enabled"),
+                func.sum(
+                    case(
+                        (
+                            (ReaderSourcePref.last_test_ok.is_(True))
+                            & (ReaderSourcePref.enabled.is_(False)),
+                            1,
+                        ),
+                        else_=0,
+                    )
+                ).label("last_test_success_disabled"),
+            ).where(ReaderSourcePref.source_type == source_type)
+        ).one()
+        return {
+            "total": int(row.total or 0),
+            "enabled": int(row.enabled or 0),
+            "complete": int(row.complete or 0),
+            "needs_js": int(row.needs_js or 0),
+            "has_explore": int(row.has_explore or 0),
+            "proven": int(row.proven or 0),
+            "failing": int(row.failing or 0),
+            "last_test_failed_enabled": int(row.last_test_failed_enabled or 0),
+            "last_test_success_disabled": int(row.last_test_success_disabled or 0),
+        }
+
+
+def query_source_prefs(
+    source_type: str = "book",
+    *,
+    q: str = "",
+    state: str = "any",
+    sort: str = "rank",
+    limit: int = 50,
+    offset: int = 0,
+    database_url: Optional[str] = None,
+) -> tuple[List[ReaderSourcePref], int]:
+    """候选源池 SQL 下推分页查询：筛条件、排序与分页全部进 SQL。
+
+    空值与空串统一排在末尾（与既有前端排序语义保持一致）。
+    """
+    session_factory = get_session_factory(database_url)
+    with session_factory() as session:
+        filters = [ReaderSourcePref.source_type == source_type]
+        keyword = (q or "").strip()
+        if keyword:
+            filters.append(ReaderSourcePref.name.contains(keyword))
+        if state == "enabled":
+            filters.append(ReaderSourcePref.enabled.is_(True))
+        elif state == "disabled":
+            filters.append(ReaderSourcePref.enabled.is_(False))
+        elif state == "failing":
+            filters.append(ReaderSourcePref.fail_count > 0)
+        elif state == "untested":
+            filters.append(ReaderSourcePref.test_count == 0)
+
+        total = int(
+            session.execute(
+                select(func.count()).select_from(ReaderSourcePref).where(*filters)
+            ).scalar_one()
+        )
+        if total == 0:
+            return [], 0
+
+        stmt = select(ReaderSourcePref).options(defer(ReaderSourcePref.source_json)).where(*filters)
+
+        if sort == "rank":
+            rank_rate = case(
+                (
+                    ReaderSourcePref.test_count > 0,
+                    cast(ReaderSourcePref.test_ok_count, Float) / ReaderSourcePref.test_count,
+                ),
+                else_=0.5,
+            )
+            stmt = stmt.order_by(
+                rank_rate.desc(),
+                ReaderSourcePref.last_ok_at.is_(None).asc(),
+                ReaderSourcePref.fail_count.asc(),
+                ReaderSourcePref.weight.desc(),
+                ReaderSourcePref.url_id.asc(),
+            )
+        else:
+            field, direction = sort.rsplit("_", 1)
+            desc_order = direction == "desc"
+            tie = ReaderSourcePref.url_id.desc() if desc_order else ReaderSourcePref.url_id.asc()
+
+            def _apply(col, missing_expr=None):
+                order_expr = col.desc() if desc_order else col.asc()
+                if missing_expr is not None:
+                    return [missing_expr.asc(), order_expr, tie]
+                return [order_expr, tie]
+
+            if field == "url_id":
+                order_by = [tie]
+            elif field == "name":
+                missing = (ReaderSourcePref.name.is_(None)) | (ReaderSourcePref.name == "")
+                order_by = _apply(func.lower(ReaderSourcePref.name), missing)
+            elif field == "verdict":
+                order_by = _apply(ReaderSourcePref.is_complete)
+            elif field == "proven":
+                order_by = _apply(
+                    ReaderSourcePref.last_ok_at, ReaderSourcePref.last_ok_at.is_(None)
+                )
+            elif field == "success_rate":
+                rate = case(
+                    (
+                        ReaderSourcePref.test_count > 0,
+                        cast(ReaderSourcePref.test_ok_count, Float) / ReaderSourcePref.test_count,
+                    ),
+                    else_=None,
+                )
+                order_by = _apply(rate, ReaderSourcePref.test_count == 0)
+            elif field == "last_test":
+                order_by = _apply(
+                    ReaderSourcePref.last_test_at, ReaderSourcePref.last_test_at.is_(None)
+                )
+            elif field == "last_error":
+                missing = (ReaderSourcePref.last_error.is_(None)) | (
+                    ReaderSourcePref.last_error == ""
+                )
+                order_by = _apply(func.lower(ReaderSourcePref.last_error), missing)
+            elif field == "weight":
+                order_by = _apply(ReaderSourcePref.weight)
+            elif field == "enabled":
+                order_by = _apply(ReaderSourcePref.enabled)
+            else:
+                order_by = [tie]
+            stmt = stmt.order_by(*order_by)
+
+        rows = list(session.execute(stmt.offset(int(offset)).limit(int(limit))).scalars().all())
+        return rows, total
 
 
 def record_source_result(
@@ -883,6 +1076,24 @@ def get_progress(
     session_factory = get_session_factory(database_url)
     with session_factory() as session:
         return session.get(ReaderProgress, (int(user_id), book_key))
+
+
+def get_progress_map(
+    book_keys: List[str],
+    user_id: int = LOCAL_USER_ID,
+    database_url: Optional[str] = None,
+) -> Dict[str, ReaderProgress]:
+    """批量取某个用户多本书的阅读进度，消除书架列表的 N+1 查询。"""
+    unique = [key for key in dict.fromkeys(book_keys) if key]
+    if not unique:
+        return {}
+    session_factory = get_session_factory(database_url)
+    with session_factory() as session:
+        stmt = select(ReaderProgress).where(
+            ReaderProgress.user_id == int(user_id),
+            ReaderProgress.book_key.in_(unique),
+        )
+        return {row.book_key: row for row in session.execute(stmt).scalars().all()}
 
 
 def save_progress(
@@ -1219,6 +1430,24 @@ def count_read(
         )
 
 
+def count_read_by_subscriptions(
+    user_id: int = LOCAL_USER_ID,
+    database_url: Optional[str] = None,
+) -> Dict[str, int]:
+    """单条 GROUP BY 查询该用户所有订阅的已读数，消除订阅列表 N+1 查询。"""
+    session_factory = get_session_factory(database_url)
+    with session_factory() as session:
+        rows = session.execute(
+            select(ReaderRssArticleState.sub_id, func.count())
+            .where(
+                ReaderRssArticleState.user_id == int(user_id),
+                ReaderRssArticleState.read.is_(True),
+            )
+            .group_by(ReaderRssArticleState.sub_id)
+        ).all()
+        return {str(sub_id): int(cnt or 0) for sub_id, cnt in rows}
+
+
 def list_favorites(
     user_id: int = LOCAL_USER_ID,
     sub_id: Optional[str] = None,
@@ -1277,9 +1506,11 @@ __all__ = [
     "compute_book_key",
     "compute_sub_id",
     "count_read",
+    "count_read_by_subscriptions",
     "get_article_states",
     "get_cached_chapter",
     "get_progress",
+    "get_progress_map",
     "get_session_factory",
     "get_shelf_book",
     "get_subscription",

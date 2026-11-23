@@ -132,3 +132,24 @@ def test_decode_gb18030_only_char():
     raw = "镕".encode("gb18030")
     text, _ = charset.decode(raw, declared="gb2312")
     assert text == "镕"
+
+
+def test_decode_utf8_and_utf16_bom():
+    utf8_bom = b"\xef\xbb\xbf" + "剑来".encode("utf-8")
+    text, encoding = charset.decode(utf8_bom)
+    assert text == "剑来"
+    assert encoding == "utf-8-sig"
+
+    utf16_bom = "雪中悍刀行".encode("utf-16")
+    text16, encoding16 = charset.decode(utf16_bom)
+    assert text16 == "雪中悍刀行"
+    assert encoding16 == "utf-16"
+
+
+def test_from_meta_reads_xml_encoding_declaration():
+    xml = '<?xml version="1.0" encoding="gb2312"?><rss><channel><title>示例</title></channel></rss>'
+    raw = xml.encode("gb18030")
+    assert charset.from_meta(raw) == "gb18030"
+    text, encoding = charset.decode(raw)
+    assert "示例" in text
+    assert encoding == "gb18030"

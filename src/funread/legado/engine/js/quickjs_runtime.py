@@ -53,6 +53,8 @@ DEFAULT_MEMORY_LIMIT = 64 * 1024 * 1024
 #: 单次求值的栈上限，挡无限递归。1MB 够正常规则用好几层。
 DEFAULT_STACK_SIZE = 1024 * 1024
 DEFAULT_EXECUTION_TIMEOUT = 5.0
+#: 子进程启动与导入 quickjs 的独立时限，避免高负载下进程 spawn 耗时吃掉规则执行预算。
+DEFAULT_SPAWN_TIMEOUT = 5.0
 # shortcut: one process per eval has startup cost; pool workers if JS-heavy searches become slow.
 _JS_SLOTS = threading.BoundedSemaphore(8)
 
@@ -131,6 +133,15 @@ def _run_js(
         ctx.eval(_BOOTSTRAP)
         for name, value in values.items():
             ctx.set(name, value)
+        #  Legado 规则常用 `$.bookId` / `$.tagList` 直接从 JSON 结果取值；
+        #  在 JS 侧把可解析的 JSON `result` 绑定到全局 `$`，非 JSON 时回落空对象。
+        ctx.eval(
+            "var $ = (function () { try { "
+            "var _p = typeof result === 'string' && result.trim() ? JSON.parse(result) : null; "
+            "return (_p && typeof _p === 'object') ? _p : {}; "
+            "} catch (_e) { return {}; } })();"
+        )
+        conn.send(("ready", None))
         result = _eval_script(ctx, script)
         if isinstance(result, quickjs.Object):
             result = json.loads(result.json())
@@ -212,6 +223,18 @@ class QuickJsRuntime:
                     process.start()
                     started = True
                     child.close()
+                    spawn_timeout = max(DEFAULT_SPAWN_TIMEOUT, self._timeout)
+                    if not parent.poll(spawn_timeout):
+                        raise TimeoutError(f"JS 子进程启动超过 {spawn_timeout:g} 秒")
+                    try:
+                        ready_msg = parent.recv()
+                    except EOFError as exc:
+                        raise RuntimeError("JS 子进程意外退出") from exc
+                    if ready_msg[0] == "error":
+                        raise RuntimeError(ready_msg[1])
+                    if ready_msg[0] != "ready":
+                        return ready_msg[1]
+
                     deadline = time.monotonic() + self._timeout
                     while True:
                         remaining = deadline - time.monotonic()

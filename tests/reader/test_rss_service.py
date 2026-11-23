@@ -120,6 +120,31 @@ def test_available_sources_filters_by_keyword(service):
     assert service.available_sources(q="不存在")["total"] == 0
 
 
+def test_available_sources_filter_is_case_insensitive(service):
+    storage.upsert_source_prefs(
+        [
+            {
+                "source_type": "rss",
+                "url_id": 1,
+                "name": "GitHub Blog",
+                "enabled": True,
+                "is_complete": True,
+                "needs_js": False,
+            }
+        ],
+        database_url=service.database_url,
+    )
+    assert service.available_sources(q="github")["total"] == 1
+    assert service.available_sources(q="BLOG")["total"] == 1
+
+
+def test_parse_opml_rejects_oversized_payload():
+    from funread.legado.engine.opml import MAX_OPML_BYTES, parse_opml
+
+    with pytest.raises(RuleSyntaxError, match="超过"):
+        parse_opml(b"x" * (MAX_OPML_BYTES + 1))
+
+
 def test_available_sources_paginates(service):
     page = service.available_sources(limit=1, offset=5)
     assert page["items"] == []
@@ -321,6 +346,34 @@ def test_article_from_a_legado_subscription(service):
     sub_id = service.subscribe_legado(1, user_id=1)["sub_id"]
     article = service.article(sub_id, 1, f"{SOURCE_BASE}/a/1")
     assert "归档正文" in article["content_html"]
+    assert article["article_key"]
+
+
+def test_article_without_content_rule_opens_without_fetching_source(service):
+    sub_id = service.subscribe_legado(1, user_id=1)["sub_id"]
+    storage.upsert_source_prefs(
+        [
+            {
+                "source_type": "rss",
+                "url_id": 1,
+                "source_json": {
+                    key: value for key, value in LEGADO_SOURCE.items() if key != "ruleContent"
+                },
+            }
+        ],
+        database_url=service.database_url,
+    )
+    service.registry.invalidate(1)
+    assert service.articles(sub_id, user_id=1)["has_content"] is False
+
+    def unexpected_fetch(timeout=None):
+        raise AssertionError("无正文规则不应抓取文章页面")
+
+    service.fetcher_factory = unexpected_fetch
+    article = service.article(sub_id, 1, f"{SOURCE_BASE}/a/1", title="归档第一篇")
+    assert article["title"] == "归档第一篇"
+    assert article["link"] == f"{SOURCE_BASE}/a/1"
+    assert article["content_html"] == ""
     assert article["article_key"]
 
 
