@@ -299,3 +299,44 @@ def test_atom_rel_enclosure_audio_is_media():
 
 def test_plain_articles_have_no_media():
     assert all(a.media_url == "" for a in parse_feed(RSS_2).items)
+
+
+def test_relative_links_images_and_enclosures_resolve_against_base_url():
+    xml = """<?xml version="1.0" encoding="utf-8"?>
+    <feed xmlns="http://www.w3.org/2005/Atom">
+      <title>相对地址博客</title>
+      <link rel="alternate" href="/blog/"/>
+      <entry>
+        <title>第一篇</title>
+        <link rel="alternate" href="/posts/1"/>
+        <link rel="enclosure" href="/audio/ep1.mp3" type="audio/mpeg"/>
+        <content type="html">&lt;p&gt;&lt;img src="/img/a.png"&gt;正文&lt;/p&gt;</content>
+      </entry>
+    </feed>"""
+    item = parse_feed(xml, source_url="https://blog.example.com/atom.xml").items[0]
+    assert item.link == "https://blog.example.com/posts/1"
+    assert item.image == "https://blog.example.com/img/a.png"
+    assert item.media_url == "https://blog.example.com/audio/ep1.mp3"
+    assert item.media_type == "audio/mpeg"
+
+
+def test_media_content_with_children_does_not_shadow_description():
+    """MRSS 的 <media:content> 常带 <media:title> 子节点，不能顶掉 <description> 正文。"""
+    xml = """<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0" xmlns:media="http://search.yahoo.com/mrss/">
+      <channel>
+        <title>某视频站</title>
+        <item>
+          <title>视频一</title>
+          <link>https://v.example.com/1</link>
+          <media:content url="https://v.example.com/1.mp4" type="video/mp4">
+            <media:title>附件标题</media:title>
+          </media:content>
+          <description><![CDATA[<p>真正的文章摘要</p>]]></description>
+        </item>
+      </channel>
+    </rss>"""
+    item = parse_feed(xml).items[0]
+    assert item.content == "<p>真正的文章摘要</p>"
+    assert item.media_url == "https://v.example.com/1.mp4"
+    assert item.media_type == "video/mp4"

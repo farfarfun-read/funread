@@ -15,20 +15,32 @@
 """
 
 import re
+import unicodedata
 from dataclasses import dataclass
 from typing import List, Sequence
 
-#: 章节名前缀的编号部分。`第100章 惊蛰` / `100.惊蛰` / `（100）惊蛰` 都剥掉，
+#: 卷名 / 正文等前导标签（如 `第一卷 第100章 惊蛰`、`正文 第100章 惊蛰`、`卷一 惊蛰`）。
+_VOLUME_PREFIX = re.compile(
+    r"^\s*(?:"
+    r"正文\s*"
+    r"|(?:第\s*(?:[0-9]+|[〇零一二三四五六七八九十百千万两]+)\s*卷|卷\s*(?:[0-9]+|[〇零一二三四五六七八九十百千万两]+))\s*"
+    r")(?=(?:第\s*)?(?:[0-9]+|[〇零一二三四五六七八九十百千万两]+)|chapter\b|ch\.)",
+    re.IGNORECASE,
+)
+
+#: 章节名前缀的编号部分。`第100章 惊蛰` / `100.惊蛰` / `（100）惊蛰` / `Chapter 100: Storm` 都剥掉，
 #: 剩下的「惊蛰」才是跨源可比的那部分。
 #:
 #: 中文数字（`第一百章`）也认 —— 归档里相当一部分源用它，而同一本书在另一个源下
 #: 很可能写成阿拉伯数字，不剥就永远匹配不上。
 _CHAPTER_PREFIX = re.compile(
     r"^\s*[（(\[【]?\s*"
-    r"(?:第\s*)?"
-    r"(?:[0-9]+|[〇零一二三四五六七八九十百千万两]+)"
-    r"\s*(?:[章节回话篇卷集]|[.、,，:：\-－—])?"
-    r"\s*[）)\]】]?\s*"
+    r"(?:"
+    r"(?:第\s*)?(?:[0-9]+|[〇零一二三四五六七八九十百千万两]+)\s*(?:[章节回话篇卷集]|[.、,，:：\-－—])?"
+    r"|(?:chapter|ch\.?)\s*[0-9]+\s*[:：.\-－—]?"
+    r")"
+    r"\s*[）)\]】]?\s*",
+    re.IGNORECASE,
 )
 
 #: 归一化时一并去掉的字符：空白与常见标点。源之间的标点习惯差异极大
@@ -42,10 +54,11 @@ def normalize_chapter_name(name: str) -> str:
     归一化后为空（例如整章名就叫「第100章」，没有标题）时返回空串 —— 调用方必须
     把空串当作「不可比」，否则所有无标题章节会互相匹配上。
     """
-    text = (name or "").strip()
+    text = unicodedata.normalize("NFKC", (name or "")).strip()
     if not text:
         return ""
-    stripped = _CHAPTER_PREFIX.sub("", text, count=1)
+    without_vol = _VOLUME_PREFIX.sub("", text, count=1)
+    stripped = _CHAPTER_PREFIX.sub("", without_vol, count=1)
     #  剥完变空说明整个名字就是个编号，那就退回原名去掉噪声 —— 至少「第100章」
     #  和「第100章」之间还能精确比
     if not stripped.strip():

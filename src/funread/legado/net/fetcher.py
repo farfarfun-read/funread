@@ -7,17 +7,20 @@ funread.legado.engine` 不该把 requests 拉进来，四段流程也才能用�
 
 import time
 from typing import Dict, Optional, Union
-from urllib.parse import quote, urlsplit, urlunsplit
+from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 
 import requests
 
 from ..engine.errors import FetchError, WebViewNotSupportedError
 from ..engine.fetch import Page, Request
 from . import charset as charset_mod
+from .ssrf import validate_public_url
 
 #  连接/读取超时。读取给得比连接宽：小说站首字节慢是常态。
 DEFAULT_TIMEOUT = (10, 20)
 MAX_RETRY = 3
+MAX_REDIRECTS = 10
+_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 
 #  响应体上限。章节正文最大也就几百 KB，再大基本是抓错了（视频/下载页）。
 MAX_BODY_BYTES = 8 * 1024 * 1024
@@ -75,11 +78,14 @@ class RequestsFetcher:
         timeout=DEFAULT_TIMEOUT,
         max_retry: int = MAX_RETRY,
         allow_web_view: bool = False,
+        block_private: bool = True,
     ):
+        self._custom_session = session is not None
         self.session = session or requests.Session()
         self.timeout = timeout
         self.max_retry = max_retry
         self.allow_web_view = allow_web_view
+        self.block_private = block_private
         self._base_headers = _default_headers()
 
     def close(self) -> None:
@@ -104,6 +110,8 @@ class RequestsFetcher:
         headers.update(request.headers or {})
 
         url, body = self._encode(request)
+        if self.block_private:
+            validate_public_url(url, resolve_dns=not self._custom_session)
         if body is not None and not any(k.lower() == "content-type" for k in headers):
             headers["Content-Type"] = FORM_CONTENT_TYPE
 
@@ -112,14 +120,11 @@ class RequestsFetcher:
 
         for attempt in range(attempts):
             try:
-                response = self.session.request(
+                response, final_url = self._send_with_redirects(
                     request.method or "GET",
                     url,
-                    data=body,
+                    body=body,
                     headers=headers,
-                    timeout=self.timeout,
-                    allow_redirects=True,
-                    stream=True,
                 )
             except requests.RequestException as exc:
                 last_error = exc
@@ -156,7 +161,7 @@ class RequestsFetcher:
             )
             return Page(
                 #  重定向后的最终地址 —— 页内相对链接必须按它解析
-                url=response.url or request.url,
+                url=response.url or final_url or request.url,
                 text=text,
                 status=response.status_code,
                 headers={str(k): str(v) for k, v in response.headers.items()},
@@ -164,6 +169,61 @@ class RequestsFetcher:
             )
 
         raise FetchError(f"请求失败：{last_error}", url=request.url)
+
+    def _send_with_redirects(
+        self,
+        method: str,
+        url: str,
+        *,
+        body: Union[str, bytes, None],
+        headers: Dict[str, str],
+    ) -> tuple[requests.Response, str]:
+        """逐跳跟随重定向，每跳发出前校验目标 URL，防止 302 跳进内网。"""
+        current_method = method
+        current_url = url
+        current_body = body
+        current_headers = headers
+
+        for _ in range(MAX_REDIRECTS + 1):
+            response = self.session.request(
+                current_method,
+                current_url,
+                data=current_body,
+                headers=current_headers,
+                timeout=self.timeout,
+                allow_redirects=not self.block_private,
+                stream=True,
+            )
+            if not self.block_private or response.status_code not in _REDIRECT_STATUSES:
+                return response, current_url
+
+            location = response.headers.get("Location") or response.headers.get("location")
+            if not location:
+                return response, current_url
+
+            response.close()
+            next_url = urljoin(current_url, location.strip())
+            validate_public_url(next_url, resolve_dns=not self._custom_session)
+            if urlsplit(next_url).netloc.lower() != urlsplit(current_url).netloc.lower():
+                # 跨主机重定向时剥离敏感凭据头，防止 Authorization/Cookie 泄露给第三方站点
+                current_headers = {
+                    k: v
+                    for k, v in current_headers.items()
+                    if k.lower() not in ("authorization", "cookie")
+                }
+            if response.status_code == 303 or (
+                response.status_code in (301, 302) and current_method.upper() == "POST"
+            ):
+                current_method = "GET"
+                current_body = None
+                current_headers = {
+                    k: v
+                    for k, v in current_headers.items()
+                    if k.lower() not in ("content-type", "content-length")
+                }
+            current_url = next_url
+
+        raise FetchError(f"重定向超过 {MAX_REDIRECTS} 次", url=url)
 
     def _encode(self, request: Request) -> tuple:
         """按源声明的字符集编码 URL 与请求体。
@@ -195,4 +255,4 @@ class RequestsFetcher:
         return b"".join(chunks)
 
 
-__all__ = ["DEFAULT_TIMEOUT", "MAX_BODY_BYTES", "MAX_RETRY", "RequestsFetcher"]
+__all__ = ["DEFAULT_TIMEOUT", "MAX_BODY_BYTES", "MAX_REDIRECTS", "MAX_RETRY", "RequestsFetcher"]

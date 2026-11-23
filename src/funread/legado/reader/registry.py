@@ -9,6 +9,7 @@
 import os
 import threading
 import time
+from collections import OrderedDict
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 from urllib.parse import urlsplit, urlunsplit
 
@@ -36,6 +37,7 @@ SOURCE_STATUS_AVAILABLE = 2
 SCAN_BATCH_SIZE = 500
 _INGEST_LOCK = threading.Lock()
 SPEC_CACHE_SECONDS = 60
+MAX_SPEC_CACHE = 512
 
 
 def _rss_identity(url: str) -> str:
@@ -65,7 +67,8 @@ class SourceRegistry:
         self.source_type = source_type
         self.database_url = database_url
         self._store: Optional[LocalSourceStore] = None
-        self._specs: Dict[int, Tuple[float, SourceSpec]] = {}
+        self._spec_lock = threading.Lock()
+        self._specs: "OrderedDict[int, Tuple[float, SourceSpec]]" = OrderedDict()
 
     @property
     def store(self) -> LocalSourceStore:
@@ -78,17 +81,27 @@ class SourceRegistry:
     def load_spec(self, url_id: int) -> Optional[SourceSpec]:
         """按 url_id 取归一化后的源。取不到 / 解析不了都返回 None。
 
-        成功结果短时缓存；缺失不缓存，其他服务器入库后即可被看见。
+        成功结果短时 LRU 缓存（线程安全、容量有界）；缺失不缓存，其他服务器入库后即可被看见。
         """
         key = int(url_id)
-        cached = self._specs.get(key)
-        if cached and time.monotonic() - cached[0] < SPEC_CACHE_SECONDS:
-            return cached[1]
+        now = time.monotonic()
+        with self._spec_lock:
+            cached = self._specs.get(key)
+            if cached is not None:
+                if now - cached[0] < SPEC_CACHE_SECONDS:
+                    self._specs.move_to_end(key)
+                    return cached[1]
+                self._specs.pop(key, None)
+
         spec = self._load_spec_uncached(key)
-        if spec is not None:
-            self._specs[key] = (time.monotonic(), spec)
-        else:
-            self._specs.pop(key, None)
+        with self._spec_lock:
+            if spec is not None:
+                self._specs[key] = (time.monotonic(), spec)
+                self._specs.move_to_end(key)
+                while len(self._specs) > MAX_SPEC_CACHE:
+                    self._specs.popitem(last=False)
+            else:
+                self._specs.pop(key, None)
         return spec
 
     def _load_spec_uncached(self, url_id: int) -> Optional[SourceSpec]:
@@ -103,10 +116,11 @@ class SourceRegistry:
 
     def invalidate(self, url_id: Optional[int] = None) -> None:
         """丢掉内存缓存。`url_id` 为空时整体丢。"""
-        if url_id is None:
-            self._specs.clear()
-        else:
-            self._specs.pop(int(url_id), None)
+        with self._spec_lock:
+            if url_id is None:
+                self._specs.clear()
+            else:
+                self._specs.pop(int(url_id), None)
 
     # ------------------------------------------------------------------ 扫描
 

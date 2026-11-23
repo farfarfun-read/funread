@@ -293,8 +293,9 @@ class BookSourceEngine:
 
 
 def _tidy_content(text: str) -> str:
-    """正文排版：去掉行首尾空白、压掉连续空行，保留段落分隔。"""
-    lines = [line.strip() for line in (text or "").splitlines()]
+    """正文排版：清掉零宽字符与行首尾空白、压掉连续空行，保留段落分隔。"""
+    cleaned = (text or "").replace("\ufeff", "").replace("\u200b", "")
+    lines = [line.strip() for line in cleaned.splitlines()]
     out: List[str] = []
     for line in lines:
         if not line and (not out or not out[-1]):

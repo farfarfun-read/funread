@@ -33,6 +33,7 @@ from . import matching, storage
 from .registry import SourceRegistry
 
 logger = getLogger("funread")
+_CURRENT_CANCEL = threading.local()
 
 #  一次聚合搜索最多试几个源。
 #
@@ -178,27 +179,32 @@ class ReaderService:
         很多站点靠「首页下发 cookie、搜索接口校验 cookie」工作，cookie jar 必须
         按源隔离，跨源复用反而会把 A 站的 cookie 发给 B 站。
         """
+        cancel_event: Optional[threading.Event] = getattr(_CURRENT_CANCEL, "event", None)
+        if cancel_event is not None and cancel_event.is_set():
+            return []
         try:
             with self.fetcher_factory(timeout=timeout) as fetcher:
                 engine = BookSourceEngine(spec, fetcher, allow_web_view=self.allow_web_view)
                 result = action(engine)
         except (JsNotSupportedError, UnsupportedFeatureError) as exc:
-            #  结构性不支持：下次选它结果一样，直接停用
-            storage.record_source_result(
-                "book",
-                url_id,
-                ok=False,
-                error=str(exc),
-                disable_after=1,
-                database_url=self.database_url,
-            )
+            if cancel_event is None or not cancel_event.is_set():
+                #  结构性不支持：下次选它结果一样，直接停用
+                storage.record_source_result(
+                    "book",
+                    url_id,
+                    ok=False,
+                    error=str(exc),
+                    disable_after=1,
+                    database_url=self.database_url,
+                )
             raise
         except Exception as exc:
-            storage.record_source_result(
-                "book", url_id, ok=False, error=str(exc), database_url=self.database_url
-            )
+            if cancel_event is None or not cancel_event.is_set():
+                storage.record_source_result(
+                    "book", url_id, ok=False, error=str(exc), database_url=self.database_url
+                )
             raise
-        if result:
+        if result and (cancel_event is None or not cancel_event.is_set()):
             storage.record_source_result("book", url_id, ok=True, database_url=self.database_url)
         return result
 
@@ -263,11 +269,22 @@ class ReaderService:
         wave_size = max(1, min(workers, SEARCH_WAVE_SIZE))
         stopped_by = "exhausted"
 
+        cancel_event = threading.Event()
+
         def _search_one(item: Tuple[int, SourceSpec]) -> Tuple[int, List[SearchBook]]:
             url_id, spec = item
-            return url_id, self._run(
-                url_id, spec, lambda engine: engine.search(keyword), timeout=SEARCH_TIMEOUT
-            )
+            if cancel_event.is_set():
+                return url_id, []
+            _CURRENT_CANCEL.event = cancel_event
+            try:
+                return url_id, self._run(
+                    url_id,
+                    spec,
+                    lambda engine: engine.search(keyword),
+                    timeout=SEARCH_TIMEOUT,
+                )
+            finally:
+                _CURRENT_CANCEL.event = None
 
         executor = ThreadPoolExecutor(max_workers=wave_size)
         pending = set()
@@ -326,7 +343,7 @@ class ReaderService:
                     stopped_by = "enough"
                     break
         finally:
-            # shortcut: running requests finish in the background; use cancellable workers if search concurrency grows.
+            cancel_event.set()
             executor.shutdown(wait=False, cancel_futures=True)
 
         stats["elapsed"] = round(time.monotonic() - started, 2)
@@ -390,9 +407,9 @@ class ReaderService:
 
         候选查询已排除未入库规则的旧元数据；静态分类判定由入库时计算。
         """
-        keyword = (q or "").strip()
+        keyword = (q or "").strip().lower()
         rows = self.registry.prefs(limit=None, explore_only=True)
-        matches = [pref for pref in rows if not keyword or keyword in (pref.name or "")]
+        matches = [pref for pref in rows if not keyword or keyword in (pref.name or "").lower()]
         items: List[Dict[str, Any]] = []
         for pref in matches[offset : offset + limit]:
             spec = self.registry.load_spec(int(pref.url_id))
@@ -592,15 +609,16 @@ class ReaderService:
         import time
 
         stats = {"total": len(chapters), "downloaded": 0, "cached": 0, "failed": 0}
+        cached_indices = set(
+            storage.list_cached_chapter_indexes(book_key, database_url=self.database_url)
+        )
         for chapter in chapters:
-            existing = storage.get_cached_chapter(
-                book_key, chapter.index, database_url=self.database_url
-            )
-            if existing is not None:
+            if chapter.index in cached_indices:
                 stats["cached"] += 1
                 continue
             try:
                 self.content(url_id, chapter, info=info, book_key=book_key)
+                cached_indices.add(chapter.index)
                 stats["downloaded"] += 1
             except Exception as exc:
                 stats["failed"] += 1
@@ -620,13 +638,19 @@ class ReaderService:
 
         `group=None` 是整个书架，`group=""` 是只看未分组的那些。
         """
-        items = []
-        for book in storage.list_shelf(
-            user_id=user_id, group=group, database_url=self.database_url
-        ):
-            progress = storage.get_progress(
-                book.book_key, user_id=user_id, database_url=self.database_url
+        books = storage.list_shelf(user_id=user_id, group=group, database_url=self.database_url)
+        progress_map = (
+            storage.get_progress_map(
+                [book.book_key for book in books],
+                user_id=user_id,
+                database_url=self.database_url,
             )
+            if books
+            else {}
+        )
+        items = []
+        for book in books:
+            progress = progress_map.get(book.book_key)
             items.append(
                 {
                     "book_key": book.book_key,

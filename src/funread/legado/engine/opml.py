@@ -17,6 +17,9 @@ from xml.sax.saxutils import quoteattr
 
 from .errors import RuleSyntaxError
 
+#: OPML 体积上限。上千条订阅的导出文件也不足 1MB，拒绝超大 XML 防止内存耗尽。
+MAX_OPML_BYTES = 4 * 1024 * 1024
+
 
 @dataclass
 class OpmlEntry:
@@ -65,6 +68,8 @@ def parse_opml(payload) -> List[OpmlEntry]:
     data = payload.encode("utf-8") if isinstance(payload, str) else payload
     if not (data or b"").strip():
         raise RuleSyntaxError("OPML 内容为空")
+    if len(data) > MAX_OPML_BYTES:
+        raise RuleSyntaxError(f"OPML 文件超过 {MAX_OPML_BYTES // 1024 // 1024}MB，拒绝解析")
 
     parser = etree.XMLParser(recover=True, resolve_entities=False, no_network=True)
     try:

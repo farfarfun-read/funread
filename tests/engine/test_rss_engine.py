@@ -298,6 +298,16 @@ def test_absolutize_html_is_a_no_op_without_a_base():
     assert absolutize_html("<img src='/a.png'>", "") == "<img src='/a.png'>"
 
 
+def test_absolutize_html_promotes_lazy_data_src_images():
+    out = absolutize_html(
+        '<img src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" data-src="/lazy/pic.jpg">'
+        '<img data-original="https://cdn.example.com/2.webp">',
+        "https://h.example.com/p/page",
+    )
+    assert 'src="https://h.example.com/lazy/pic.jpg"' in out
+    assert 'src="https://cdn.example.com/2.webp"' in out
+
+
 def test_absolutize_html_returns_the_input_when_it_cannot_parse():
     """正文拿不到图片比正文整段丢掉要好得多。"""
     assert absolutize_html("", "https://h.example.com/") == ""

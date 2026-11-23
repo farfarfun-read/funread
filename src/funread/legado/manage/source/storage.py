@@ -331,8 +331,14 @@ def _iter_source_urls(record: SourceListRecord) -> Iterator[str]:
 
 
 def download_source_list_url(url: str, timeout: int = 30) -> Any:
+    from funread.legado.net.ssrf import validate_public_url
+
+    validate_public_url(url)
     with requests.get(url, timeout=timeout, stream=True) as response:
         response.raise_for_status()
+        final_url = getattr(response, "url", None)
+        if isinstance(final_url, str) and final_url and final_url != url:
+            validate_public_url(final_url)
         body = bytearray()
         for chunk in response.iter_content(64 * 1024):
             body.extend(chunk)

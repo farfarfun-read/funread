@@ -364,7 +364,7 @@ class RuleEvaluator:
         return string_value(str(result))
 
     def _expand_interpolation(self, expression: str) -> Optional[str]:
-        """`{{key}}` / `{{page}}` / 纯算术不走 JS。"""
+        """`{{key}}` / `{{page}}` / `{{$.path}}` / `{{@@rule}}` / 纯算术不走 JS。"""
         env = {
             "key": self._context.get("key", ""),
             "page": self._context.get("page", 1),
@@ -374,6 +374,20 @@ class RuleEvaluator:
             return str(env["key"])
         if stripped == "page":
             return str(env["page"])
+        if stripped.startswith("@@"):
+            #  Legado 模板里的规则插值（如 `{{@@a.0@href##chapter##book}}`），不是 JS
+            return self.string(stripped[2:])
+        if stripped.startswith(("$.", "$[")):
+            #  Legado 模板里的 JSON 取值（如 `{{$.bookId}}`、`{{$.creator.user_id}}`）
+            if self._value.backend is JSON_BACKEND:
+                return self._eval_jsonpath(
+                    JsonPathAtom(raw=stripped, expression=stripped)
+                ).as_string()
+            text = self.text.strip()
+            if text.startswith(("{", "[")):
+                return self._eval_jsonpath(
+                    JsonPathAtom(raw=stripped, expression=stripped)
+                ).as_string()
         computed = MiniExpr.try_eval(stripped, env)
         return None if computed is None else str(computed)
 

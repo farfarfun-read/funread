@@ -27,7 +27,6 @@ from ..engine import (
     UnsupportedFeatureError,
     WebViewNotSupportedError,
     build_opml,
-    feed_title,
     parse_feed,
     parse_opml,
 )
@@ -79,14 +78,14 @@ class RssService:
 
         只列已入库且通过静态判定的源；源规则在数据库中，不打网。
         """
-        keyword = (q or "").strip()
+        keyword = (q or "").strip().lower()
         rows = self.registry.prefs(limit=None)
         matches = [
             pref
             for pref in rows
             if pref.is_complete
             and not pref.needs_js
-            and (not keyword or keyword in (pref.name or ""))
+            and (not keyword or keyword in (pref.name or "").lower())
         ]
         items: List[Dict[str, Any]] = []
         for pref in matches[offset : offset + limit]:
@@ -212,9 +211,14 @@ class RssService:
         if not url.lower().startswith(("http://", "https://")):
             raise RuleSyntaxError("feed 地址必须以 http:// 或 https:// 开头")
 
+        from ..net.ssrf import validate_public_url
+
+        validate_public_url(url, resolve_dns=False)
+
         payload = self._download(url)
         page = parse_feed(payload, source_url=url)
-        resolved = title or feed_title(payload, default="") or url
+        parsed_title = page.items[0].source_name if page.items else ""
+        resolved = title or parsed_title or url
 
         sub_id = storage.upsert_subscription(
             {"kind": KIND_FEED, "feed_url": url, "title": resolved[:255]},
@@ -256,11 +260,19 @@ class RssService:
             for row in storage.list_subscriptions(user_id=user_id, database_url=self.database_url)
             if row.kind == KIND_FEED and row.feed_url
         }
+        from ..engine.errors import FetchError
+        from ..net.ssrf import validate_public_url
+
         imported = 0
         skipped = 0
         for entry in entries:
             url = entry.xml_url.strip()
             if not url.lower().startswith(("http://", "https://")):
+                skipped += 1
+                continue
+            try:
+                validate_public_url(url, resolve_dns=False)
+            except FetchError:
                 skipped += 1
                 continue
             if url.lower() in existing:
@@ -303,12 +315,15 @@ class RssService:
         return self._to_dict(row)
 
     def subscriptions(self, user_id: int) -> List[Dict[str, Any]]:
-        return [
-            self._to_dict(row)
-            for row in storage.list_subscriptions(user_id=user_id, database_url=self.database_url)
-        ]
+        rows = storage.list_subscriptions(user_id=user_id, database_url=self.database_url)
+        read_counts = (
+            storage.count_read_by_subscriptions(user_id=user_id, database_url=self.database_url)
+            if rows
+            else {}
+        )
+        return [self._to_dict(row, read_count=read_counts.get(row.sub_id, 0)) for row in rows]
 
-    def _to_dict(self, row) -> Dict[str, Any]:
+    def _to_dict(self, row, *, read_count: Optional[int] = None) -> Dict[str, Any]:
         return {
             "sub_id": row.sub_id,
             "kind": row.kind,
@@ -319,8 +334,12 @@ class RssService:
             "group": row.group or "",
             "last_fetched_at": (row.last_fetched_at.isoformat() if row.last_fetched_at else ""),
             "last_error": row.last_error or "",
-            "read_count": storage.count_read(
-                row.sub_id, user_id=row.user_id, database_url=self.database_url
+            "read_count": (
+                read_count
+                if read_count is not None
+                else storage.count_read(
+                    row.sub_id, user_id=row.user_id, database_url=self.database_url
+                )
             ),
         }
 
@@ -400,7 +419,7 @@ class RssService:
             "items": payload,
             "next_url": result.next_url,
             "category": result.category,
-            #  有没有正文规则决定界面是「点进去读」还是「点进去跳浏览器」
+            #  无正文规则时详情页仍可查看文章信息，并提供原文链接。
             "has_content": self._has_content_rule(row),
         }
 
@@ -447,6 +466,18 @@ class RssService:
 
         if row.kind == KIND_LEGADO:
             spec = self._spec(int(row.url_id))
+            if not self._has_content_rule(row):
+                return {
+                    "article_key": storage.compute_article_key(link),
+                    "title": title,
+                    "link": link,
+                    "pub_date": "",
+                    "description": "",
+                    "image": "",
+                    "media_url": "",
+                    "media_type": "",
+                    "content_html": "",
+                }
             try:
                 with self.fetcher_factory(timeout=FETCH_TIMEOUT) as fetcher:
                     engine = RssSourceEngine(spec, fetcher, allow_web_view=self.allow_web_view)

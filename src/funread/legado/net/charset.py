@@ -38,9 +38,21 @@ _META_HTTP_EQUIV_RE = re.compile(
     rb"""<meta[^>]+http-equiv\s*=\s*["']?content-type["']?[^>]+content\s*=\s*["'][^"']*charset\s*=\s*([\w\-]+)""",
     re.I,
 )
+_XML_ENCODING_RE = re.compile(rb"""<\?xml[^>]+encoding\s*=\s*["']\s*([\w\-]+)\s*["']""", re.I)
 
 #  meta 只可能在文档头部，不用扫全文
 _META_SCAN_BYTES = 4096
+
+
+def from_bom(raw: bytes) -> str:
+    """从字节流开头的 BOM 判定编码（UTF-8 / UTF-16）。"""
+    if not raw:
+        return ""
+    if raw.startswith(b"\xef\xbb\xbf"):
+        return "utf-8-sig"
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return "utf-16"
+    return ""
 
 
 def normalize(name: Optional[str]) -> str:
@@ -74,9 +86,9 @@ def from_content_type(content_type: Optional[str]) -> str:
 
 
 def from_meta(raw: bytes) -> str:
-    """从 HTML 头部的 `<meta>` 里嗅编码。"""
+    """从 HTML 头部的 `<meta>` 或 XML 声明 `<?xml ... encoding=...?>` 里嗅编码。"""
     head = raw[:_META_SCAN_BYTES]
-    for pattern in (_META_HTTP_EQUIV_RE, _META_CHARSET_RE):
+    for pattern in (_XML_ENCODING_RE, _META_HTTP_EQUIV_RE, _META_CHARSET_RE):
         match = pattern.search(head)
         if match:
             found = normalize(match.group(1).decode("ascii", "ignore"))
@@ -106,6 +118,7 @@ def resolve(
     """按优先级定下解码用的编码名。永远返回一个可用的编码。"""
     for candidate in (
         normalize(declared),
+        from_bom(raw),
         from_content_type(content_type),
         from_meta(raw),
         detect(raw),
@@ -122,12 +135,14 @@ def decode(raw: bytes, *, declared: str = "", content_type: str = "") -> tuple:
     替换符，也不想看到一片空白。
     """
     encoding = resolve(raw, declared=declared, content_type=content_type)
-    return raw.decode(encoding, errors="replace"), encoding
+    codec = "utf-8-sig" if encoding == "utf-8" and raw.startswith(b"\xef\xbb\xbf") else encoding
+    return raw.decode(codec, errors="replace"), encoding
 
 
 __all__ = [
     "decode",
     "detect",
+    "from_bom",
     "from_content_type",
     "from_meta",
     "normalize",

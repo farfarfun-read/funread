@@ -36,7 +36,7 @@ _LINK_FALLBACK = "href"
 
 
 def absolutize_html(html: str, base_url: str) -> str:
-    """把 HTML 片段里的相对链接按 `base_url` 绝对化。
+    """把 HTML 片段里的相对链接按 `base_url` 绝对化，并恢复懒加载图片地址。
 
     给 `loadWithBaseUrl` 用。纯 lxml，没有新依赖。解析不动就原样返回 —— 正文
     拿不到图片比正文整段丢掉要好得多。
@@ -48,6 +48,14 @@ def absolutize_html(html: str, base_url: str) -> str:
         from lxml import html as lxml_html
 
         fragment = lxml_html.fragment_fromstring(text, create_parent="div")
+        for img in fragment.xpath(".//img"):
+            current_src = (img.get("src") or "").strip()
+            if not current_src or current_src.lower().startswith("data:image/"):
+                for attr in ("data-src", "data-original", "data-lazy-src", "data-actualsrc"):
+                    candidate = (img.get(attr) or "").strip()
+                    if candidate:
+                        img.set("src", candidate)
+                        break
         fragment.make_links_absolute(base_url, resolve_base_href=True)
         #  只要内部 HTML：create_parent 包的那层 div 不是源站内容
         inner = (fragment.text or "") + "".join(

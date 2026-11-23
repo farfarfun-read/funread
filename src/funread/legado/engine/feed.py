@@ -13,6 +13,7 @@
 
 import re
 from typing import List, Optional
+from urllib.parse import urljoin
 
 from .errors import RuleSyntaxError
 from .models import RssArticle, RssPage
@@ -63,23 +64,32 @@ def _children(parent, name: str):
     return [child for child in parent if _localname(child.tag) == name]
 
 
+def _resolve_url(url: str, base_url: str = "") -> str:
+    cleaned = (url or "").strip()
+    if not cleaned:
+        return ""
+    if not base_url or cleaned.startswith(("http://", "https://", "mailto:", "data:")):
+        return cleaned
+    return urljoin(base_url, cleaned)
+
+
 def _link_of(entry, base_url: str = "") -> str:
     """文章链接。
 
     RSS 用 `<link>文本</link>`，Atom 用 `<link rel="alternate" href=...>`。
     Atom 里 `rel="self"`/`rel="enclosure"` 不是文章地址，必须挑出 alternate
-    （或没有 rel 的那个，按规范等价于 alternate）。
+    （或没有 rel 的那个，按规范等价于 alternate）。支持按 `base_url` 补全相对地址。
     """
     candidates = [child for child in entry if _localname(child.tag) == "link"]
     for child in candidates:
         rel = (child.get("rel") or "alternate").strip().lower()
         href = (child.get("href") or "").strip()
         if href and rel == "alternate":
-            return href
+            return _resolve_url(href, base_url)
     for child in candidates:
         text = _text_of(child)
         if text:
-            return text
+            return _resolve_url(text, base_url)
     #  有些 feed 只给 guid，而 guid 常常就是永久链接
     guid = _first(entry, "guid", "id")
     text = _text_of(guid)
@@ -100,50 +110,39 @@ def _media_kind(node) -> str:
     return (node.get("medium") or "").lower().strip()
 
 
-def _image_of(entry, description: str, content: str) -> str:
-    """配图。依次试 media:thumbnail / media:content / enclosure / 正文首图。
-
-    `media:content` 与 `enclosure` 都要先看类型：它们装的可能是视频或音频，
-    那个 URL 塞进 `<img>` 只会得到一张坏图。类型缺失的 `enclosure` 仍按图片处理
-    （旧 feed 常省略 type），但 `media:content` 没有 type 也没有 medium 的就跳过
-    —— MRSS 里它更常是视频。
-    """
+def _image_of(entry, description: str, content: str, base_url: str = "") -> str:
+    """配图。依次试 media:thumbnail / media:content / enclosure / 正文首图。"""
     node = _first(entry, "thumbnail")
     if node is not None and node.get("url"):
-        return node.get("url") or ""
+        return _resolve_url(node.get("url") or "", base_url)
     for node in _children(entry, "content"):
         if node.get("url") and _media_kind(node) == "image":
-            return node.get("url") or ""
+            return _resolve_url(node.get("url") or "", base_url)
     enclosure = _first(entry, "enclosure")
     if enclosure is not None:
         url = (enclosure.get("url") or "").strip()
         if url and _media_kind(enclosure) in ("", "image"):
-            return url
+            return _resolve_url(url, base_url)
     for body in (content, description):
         found = _IMG_RE.search(body or "")
         if found:
-            return found.group(1)
+            return _resolve_url(found.group(1), base_url)
     return ""
 
 
-def _media_of(entry) -> tuple:
-    """附件里的音频或视频：`(url, mime)`。没有就 `("", "")`。
-
-    播客的音频地址一直就在 `<enclosure>` 里，早先 `_image_of` 拿到它又因为不是
-    `image/*` 扔掉了。这里把它接住。只认 audio 与 video —— 其它类型（pdf 一类）
-    不是「能在阅读器里播」的东西。
-    """
+def _media_of(entry, base_url: str = "") -> tuple:
+    """附件里的音频或视频：`(url, mime)`。没有就 `("", "")`。"""
     candidates = list(_children(entry, "enclosure")) + list(_children(entry, "content"))
     for node in candidates:
         url = (node.get("url") or "").strip()
         if url and _media_kind(node) in ("audio", "video"):
-            return url, (node.get("type") or "").lower().strip()
+            return _resolve_url(url, base_url), (node.get("type") or "").lower().strip()
     #  Atom 的 enclosure 是 <link rel="enclosure" href=... type=...>
     for node in _children(entry, "link"):
         if (node.get("rel") or "") == "enclosure":
             url = (node.get("href") or "").strip()
             if url and _media_kind(node) in ("audio", "video"):
-                return url, (node.get("type") or "").lower().strip()
+                return _resolve_url(url, base_url), (node.get("type") or "").lower().strip()
     return "", ""
 
 
@@ -151,23 +150,27 @@ def _content_of(entry) -> str:
     """正文 HTML。
 
     优先级 `content:encoded` > Atom `content` > `description`/`summary`：
-    前两者是全文，`description` 在多数 feed 里只是摘要。注意不要压空白 ——
-    这是 HTML，交给渲染端。
+    前两者是全文，`description` 在多数 feed 里只是摘要。跳过 MRSS 的
+    `<media:content url="...">` 节点，避免把媒体附件标签错当成正文。
     """
     for name in ("encoded", "content", "description", "summary"):
-        node = _first(entry, name)
-        if node is None:
-            continue
-        #  Atom 的 content 可能是 XHTML 子树而不是文字
-        inner = "".join(part if isinstance(part, str) else "" for part in (node.text or "",))
-        if inner.strip():
-            return inner
-        if len(node):
-            from lxml import etree
+        for node in _children(entry, name):
+            if name == "content":
+                tag = node.tag if isinstance(node.tag, str) else ""
+                if tag.startswith(f"{{{_NS['media']}}}") or node.get("url"):
+                    continue
+            #  Atom 的 content 可能是 XHTML 子树而不是文字
+            inner = "".join(part if isinstance(part, str) else "" for part in (node.text or "",))
+            if inner.strip():
+                return inner
+            if len(node):
+                from lxml import etree
 
-            return "".join(
-                etree.tostring(child, encoding="unicode", method="html") for child in node
-            ).strip()
+                rendered = "".join(
+                    etree.tostring(child, encoding="unicode", method="html") for child in node
+                ).strip()
+                if rendered:
+                    return rendered
     return ""
 
 
@@ -225,6 +228,7 @@ def parse_feed(payload, *, source_url: str = "") -> RssPage:
         raise RuleSyntaxError("这个地址里没有 item/entry，可能不是 feed")
 
     feed_title = _text_of(_first(container, "title"))
+    channel_base = _link_of(container, base_url=source_url) or source_url
     articles: List[RssArticle] = []
     for entry in entries:
         title = _text_of(_first(entry, "title"))
@@ -232,14 +236,16 @@ def parse_feed(payload, *, source_url: str = "") -> RssPage:
         description = _description_of(entry)
         if not title.strip() and not content.strip():
             continue
-        media_url, media_type = _media_of(entry)
+        article_link = _link_of(entry, base_url=channel_base)
+        entry_base = article_link or channel_base
+        media_url, media_type = _media_of(entry, base_url=entry_base)
         articles.append(
             RssArticle(
                 title=title,
-                link=_link_of(entry),
+                link=article_link,
                 pub_date=_pub_date_of(entry),
                 description=description,
-                image=_image_of(entry, description, content),
+                image=_image_of(entry, description, content, base_url=entry_base),
                 media_url=media_url,
                 media_type=media_type,
                 content=content,
