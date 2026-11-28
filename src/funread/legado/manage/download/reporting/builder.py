@@ -41,7 +41,7 @@ ORG_REPOS = [
 RSS_SOURCES = [
     {
         "label": "github",
-        "href": "yuedu://rssSource/importonline?src=https://github.com/farfarfun/funread-cache/raw/master/funread/legado/snapshot/lasted/funread.json",
+        "href": "yuedu://rssSource/importonline?src=https://github.com/farfarfun-read/funread-cache/raw/master/funread/legado/snapshot/lasted/funread.json",
     },
     {
         "label": "gitee",

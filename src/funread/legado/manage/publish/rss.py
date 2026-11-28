@@ -21,7 +21,7 @@ DEFAULT_ICON_URL = "https://via.placeholder.com/150"
 CAT_API_URL = "https://api.thecatapi.com/v1/images/search?size=full"
 DEFAULT_TIMEOUT = 10
 REQUEST_RETRIES = 2
-DEFAULT_REPO = "farfarfun/funread-cache"
+DEFAULT_REPO = "farfarfun-read/funread-cache"
 DEFAULT_ICON_FETCH_WORKERS = 8
 
 EXTERNAL_SOURCES = [
@@ -41,10 +41,16 @@ class _BookSourceProcessor(BaseProcessor):
 
     def process(self, item: tuple[int, dict[str, Any]]) -> tuple[int, dict[str, Any]]:
         index, dir_info = item
+        owner, _, name = self.task.repo.partition("/")
+        pages_url = (
+            f"https://{owner}.github.io/{name}/{dir_info['path']}/index.html"
+            if name
+            else f"https://farfarfun-read.github.io/{self.task.repo}/{dir_info['path']}/index.html"
+        )
         source = {
             "title": dir_info["name"],
             "pic": self.task.random_icon(),
-            "url": f"https://farfarfun.github.io/{self.task.repo}/{dir_info['path']}/index.html",
+            "url": pages_url,
             "description": dir_info.get("description", "Legado source"),
             "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         }

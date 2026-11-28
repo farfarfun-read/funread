@@ -36,7 +36,7 @@ class UpdateEntrance:
             )
         self.drive = GithubDrive()
         self.drive.login(
-            repo_owner="farfarfun",
+            repo_owner="farfarfun-read",
             repo_name="funread-cache",
             branch="master",
         )
@@ -63,7 +63,7 @@ class UpdateEntrance:
                 {
                     "title": dir_info["name"],
                     "pic": self.random_icon(),
-                    "url": f"https://farfarfun.github.io/funread-cache/{dir_info['fid']}/index.html",
+                    "url": f"https://farfarfun-read.github.io/funread-cache/{dir_info['fid']}/index.html",
                     "description": "this is content",
                 }
             )
@@ -96,7 +96,7 @@ class UpdateEntrance:
         """更新聚合入口文件。"""
         rss = {
             "源": "https://gitee.com/farfarfun/funread-cache/raw/master/funread/legado/snapshot/lasted/source.json",
-            "源(备)": "https://github.com/farfarfun/funread-cache/raw/master/funread/legado/snapshot/lasted/source.json",
+            "源(备)": "https://github.com/farfarfun-read/funread-cache/raw/master/funread/legado/snapshot/lasted/source.json",
         }
 
         data2 = [

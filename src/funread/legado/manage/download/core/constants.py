@@ -1,6 +1,6 @@
 """Shared constants for source download pipeline."""
 
-DEFAULT_REPO = "farfarfun/funread-cache"
+DEFAULT_REPO = "farfarfun-read/funread-cache"
 DEFAULT_DIR_PATH = "funread/legado/snapshot/lasted"
 EXPORT_BATCH_SIZE = 500
 INITIAL_COUNTER = 1000

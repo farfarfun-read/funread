@@ -34,9 +34,9 @@ reader = [ "funread[parse]",]
 publish = [ "fundrive>=2.0.81; python_version >= '3.12'",]
 
 [project.urls]
-Organization = "https://github.com/farfarfun"
-Repository = "https://github.com/farfarfun/funread"
-Releases = "https://github.com/farfarfun/funread/releases"
+Organization = "https://github.com/farfarfun-read"
+Repository = "https://github.com/farfarfun-read/funread"
+Releases = "https://github.com/farfarfun-read/funread/releases"
 
 [dependency-groups]
 dev = [ "pytest>=8.0.0", "pytest-cov>=4.0.0", "ruff>=0.1.0", "mypy>=1.0.0", "httpx2>=2.0.0",]

@@ -61,7 +61,7 @@ def test_update_entrance_logs_into_funread_cache(monkeypatch):
 
     assert entrance.drive is fake_drive
     assert fake_drive.login_calls == [
-        ((), {"repo_owner": "farfarfun", "repo_name": "funread-cache", "branch": "master"})
+        ((), {"repo_owner": "farfarfun-read", "repo_name": "funread-cache", "branch": "master"})
     ]
 
 
@@ -105,10 +105,10 @@ def test_update_rss_task_logs_into_configured_repo(monkeypatch):
     fake_drive = _FakeGithubDrive()
     monkeypatch.setattr(rss_module, "GithubDrive", lambda: fake_drive)
 
-    task = rss_module.UpdateRssTask(repo="farfarfun/funread-cache")
+    task = rss_module.UpdateRssTask(repo="farfarfun-read/funread-cache")
 
-    assert fake_drive.login_calls == [(("farfarfun/funread-cache",), {})]
-    assert task.repo == "farfarfun/funread-cache"
+    assert fake_drive.login_calls == [(("farfarfun-read/funread-cache",), {})]
+    assert task.repo == "farfarfun-read/funread-cache"
 
 
 def test_update_rss_task_random_icon_falls_back_after_retries(monkeypatch):
