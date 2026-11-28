@@ -261,6 +261,8 @@ class SourceSpec:
     group: str = ""
     comment: str = ""
     login_url: str = ""
+    js_lib: str = ""
+    book_url_pattern: str = ""
     header: Dict[str, str] = field(default_factory=dict)
     search_url: str = ""
     explore_url: str = ""
@@ -301,6 +303,11 @@ class SourceSpec:
                 normalized.get("bookSourceComment") or normalized.get("sourceComment")
             ),
             login_url=_as_text(normalized.get("loginUrl")),
+            js_lib=_as_text(normalized.get("jsLib")),
+            book_url_pattern=_as_text(
+                normalized.get("bookUrlPattern")
+                or groups.get("ruleBookInfo", {}).get("urlPattern")
+            ),
             header=_parse_header(normalized.get("header")),
             search_url=_as_text(normalized.get("searchUrl")),
             explore_url=_as_text(normalized.get("exploreUrl")),

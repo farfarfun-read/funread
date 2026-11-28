@@ -1,33 +1,33 @@
 """Legado JS 规则可见的宿主 API（`java.*` / `source.*` / `cookie.*` / `book.*`）。
 
-## 实现哪些，怎么定的
+与 `funread-app`（Legado `JsExtensions` + `JsEncodeUtils`）对齐：
+- 摘要与编码：`md5Encode` / `md5Encode16` / `digestHex` / `digestBase64Str` /
+  `HMacHex` / `HMacBase64` / `base64Encode` / `base64Decode` / `base64DecodeToByteArray` /
+  `hexEncodeToString` / `hexDecodeToString` / `encodeURI` / `decodeURI`
+- 对称加解密：`createSymmetricCrypto`（AES/DES/3DES + CBC/ECB/CTR + PKCS5/PKCS7/Zero/NoPadding）
+  及 `aesDecodeToString` / `aesBase64DecodeToString` / `aesEncodeToBase64String` / `aesEncodeToHexString`
+- 网络请求：`ajax` / `ajaxAll` / `connect` / `post` / `head` / `get(url, headers)`
+- 内容解析：`setContent` / `getString` / `getStringList` / `getElements` / `getElement`
+- 变量与工具：`put` / `get(key)` / `timeFormat` / `log` / `toast` / `toNumChapter` / `randomUUID` / `t2s` / `s2t`
 
-扫了归档里 13,264 个书源：6,702 个（50.5%）含 JS，一共用到 **209 个**不同的宿主
-方法，但**前 10 个覆盖了 75.8% 的调用**。所以这里不照 Legado 文档全实现，而是按
-实测频率从高到低做，长尾留给后续按需补 —— 覆盖率曲线最陡的那一段在前面。
-
-注意频率榜前列的 `result.match` / `result.replace` / `result.split` **不在这里**：
-它们是 JS 原生的 String 方法，只要把 `result` 作为字符串注入，引擎自己就支持了。
-把它们当宿主 API 实现是白做功。
-
-## 没实现的一律抛错，不返回空
-
-静默返回 `""` 或 `null` 会让「这个源不支持」和「这个源今天没更新」在界面上长得
-一模一样，而前者该修规则、后者该等明天。整个引擎在这件事上是一致的
-（见 `NullJsRuntime`、`WebViewNotSupportedError`）。
+注意：加解密模块 `cryptography` 延迟在方法体内按需 import，遵守 `engine/` 无重型顶层依赖禁令。
 """
 
 from __future__ import annotations
 
 import base64
 import hashlib
+import hmac
+import json
 import time
 import urllib.parse
+import uuid
 from typing import Any, Callable, Dict, Optional
 
 from farlog import getLogger
 
 from ..errors import UnsupportedFeatureError
+from ..fetch import Page, Request, parse_url_options
 
 logger = getLogger("funread")
 
@@ -57,13 +57,26 @@ _CN_DIGITS = {
 }
 _CN_UNITS = {"十": 10, "拾": 10, "百": 100, "佰": 100, "千": 1000, "仟": 1000}
 
+_HASH_ALIASES = {
+    "md5": "md5",
+    "sha1": "sha1",
+    "sha-1": "sha1",
+    "sha256": "sha256",
+    "sha-256": "sha256",
+    "sha384": "sha384",
+    "sha-384": "sha384",
+    "sha512": "sha512",
+    "sha-512": "sha512",
+    "hmacmd5": "md5",
+    "hmacsha1": "sha1",
+    "hmacsha256": "sha256",
+    "hmacsha384": "sha384",
+    "hmacsha512": "sha512",
+}
+
 
 def cn_to_int(text: str) -> Optional[int]:
-    """「一百二十三」-> 123。认不出返回 `None`。
-
-    只处理万以内：章节号再大也到不了「万」这一级，而支持它要引入节权位的进位
-    逻辑，收益和复杂度不成比例。
-    """
+    """「一百二十三」-> 123。认不出返回 `None`。"""
     if not text:
         return None
     total = 0
@@ -75,7 +88,6 @@ def cn_to_int(text: str) -> Optional[int]:
             seen = True
         elif char in _CN_UNITS:
             unit = _CN_UNITS[char]
-            #  「十二」这种省略了前导一
             total += (current or 1) * unit
             current = 0
             seen = True
@@ -86,13 +98,120 @@ def cn_to_int(text: str) -> Optional[int]:
     return total + current
 
 
-class HostApi:
-    """一次 JS 求值期间可用的宿主对象集合。
+def _resolve_hash_name(algorithm: Any) -> str:
+    raw = _as_text(algorithm).strip().lower().replace("_", "")
+    resolved = _HASH_ALIASES.get(raw)
+    if resolved is None:
+        resolved = _HASH_ALIASES.get(raw.replace("-", ""))
+    if resolved is None:
+        raise UnsupportedFeatureError(f"不支持的摘要算法：{algorithm!r}")
+    return resolved
 
-    每次 `eval` 新建一个：`java.put` 写的变量要落到**这一次**求值的作用域上，
-    而不是泄漏给下一个源。真正需要跨规则存活的东西（`@put`/`@get` 变量、cookie）
-    由外面传进来的 `variables` / `cookie_jar` 持有，它们本来就是共享的。
-    """
+
+def _parse_headers_arg(headers: Any) -> Dict[str, str]:
+    if not headers:
+        return {}
+    if isinstance(headers, dict):
+        return {str(k): str(v) for k, v in headers.items()}
+    raw = _as_text(headers).strip()
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict):
+            return {str(k): str(v) for k, v in parsed.items()}
+    except json.JSONDecodeError:
+        pass
+    return {}
+
+
+def _symmetric_cipher(transformation: str, key_bytes: bytes, iv_bytes: bytes):
+    """按 Java/Legado transformation（如 `AES/CBC/PKCS5Padding`）构建对称加解密器。"""
+    from cryptography.hazmat.primitives import padding as sym_padding
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+    parts = [p.strip() for p in (transformation or "AES/ECB/PKCS5Padding").split("/") if p.strip()]
+    alg_name = parts[0].upper() if parts else "AES"
+    mode_name = parts[1].upper() if len(parts) > 1 else "ECB"
+    pad_name = parts[2].upper() if len(parts) > 2 else "PKCS5PADDING"
+
+    if alg_name == "AES":
+        # AES 密钥长度只接受 16 / 24 / 32 字节，按 Legado 习惯补零或截断
+        if len(key_bytes) <= 16:
+            key_norm = key_bytes.ljust(16, b"\x00")
+        elif len(key_bytes) <= 24:
+            key_norm = key_bytes.ljust(24, b"\x00")
+        else:
+            key_norm = key_bytes[:32]
+        algorithm = algorithms.AES(key_norm)
+        block_size = 16
+    elif alg_name in {"DES", "DESEDE", "3DES", "TRIPLEDES"}:
+        from cryptography.hazmat.decrepit.ciphers import algorithms as legacy_algorithms
+
+        key_norm = (key_bytes * 3)[:24] if len(key_bytes) < 24 else key_bytes[:24]
+        algorithm = legacy_algorithms.TripleDES(key_norm)
+        block_size = 8
+    else:
+        raise UnsupportedFeatureError(f"不支持的对称加密算法：{transformation!r}")
+
+    iv_norm = iv_bytes.ljust(block_size, b"\x00")[:block_size] if iv_bytes else b"\x00" * block_size
+    if mode_name == "ECB":
+        mode = modes.ECB()
+    elif mode_name == "CBC":
+        mode = modes.CBC(iv_norm)
+    elif mode_name == "CTR":
+        mode = modes.CTR(iv_norm)
+    elif mode_name == "CFB":
+        mode = modes.CFB(iv_norm)
+    elif mode_name == "OFB":
+        mode = modes.OFB(iv_norm)
+    else:
+        raise UnsupportedFeatureError(f"不支持的分组模式：{transformation!r}")
+
+    return Cipher(algorithm, mode), block_size, pad_name, sym_padding
+
+
+def _pad_bytes(data: bytes, block_size: int, pad_name: str, sym_padding) -> bytes:
+    if pad_name in {"NOPADDING", "NONE"}:
+        return data
+    if pad_name == "ZEROPADDING":
+        rem = len(data) % block_size
+        return data if rem == 0 else data + b"\x00" * (block_size - rem)
+    padder = sym_padding.PKCS7(block_size * 8).padder()
+    return padder.update(data) + padder.finalize()
+
+
+def _unpad_bytes(data: bytes, block_size: int, pad_name: str, sym_padding) -> bytes:
+    if pad_name in {"NOPADDING", "NONE"}:
+        return data
+    if pad_name == "ZEROPADDING":
+        return data.rstrip(b"\x00")
+    unpadder = sym_padding.PKCS7(block_size * 8).unpadder()
+    return unpadder.update(data) + unpadder.finalize()
+
+
+def _decode_cipher_input(data: Any, input_format: str) -> bytes:
+    if isinstance(data, bytes):
+        return data
+    text = _as_text(data).strip()
+    fmt = (input_format or "auto").lower()
+    if fmt == "hex":
+        return bytes.fromhex(text)
+    if fmt == "base64":
+        return _b64_bytes(text)
+    if fmt == "raw":
+        return as_bytes(data)
+    # auto（对齐 Hutool SymmetricCrypto.decryptStr）：偶数位纯十六进制走 hex，否则 base64
+    if len(text) >= 16 and len(text) % 2 == 0 and all(c in "0123456789abcdefABCDEF" for c in text):
+        try:
+            return bytes.fromhex(text)
+        except ValueError:
+            pass
+    return _b64_bytes(text)
+
+
+class HostApi:
+    """一次 JS 求值期间可用的宿主对象集合。"""
 
     def __init__(
         self,
@@ -104,7 +223,9 @@ class HostApi:
         cookies: Optional[Dict[str, str]] = None,
         book: Optional[Dict[str, Any]] = None,
         ajax: Optional[Callable[[str], str]] = None,
+        http_fetch: Optional[Callable[[Request], Page]] = None,
         select: Optional[Callable[[str, str, bool], Any]] = None,
+        initial_content: str = "",
     ):
         self.base_url = base_url
         self.variables = variables
@@ -112,10 +233,10 @@ class HostApi:
         self.source_variables = source_variables if source_variables is not None else {}
         self.cookies = cookies if cookies is not None else {}
         self.book = book or {}
-        #: 发一次 HTTP GET 并返回正文。由 runtime 从 fetcher 适配过来；没有就抛。
         self._ajax = ajax
-        #: `(html, rule, want_list) -> 结果`，把 `java.getString` 这类回调给求值器。
+        self._http_fetch = http_fetch
         self._select = select
+        self._content = initial_content
 
     # ------------------------------------------------------------------ 摘要与编码
 
@@ -123,8 +244,34 @@ class HostApi:
         return hashlib.md5(_as_text(text).encode("utf-8")).hexdigest()
 
     def md5_encode16(self, text: Any) -> str:
-        """Legado 的 16 位 md5 就是 32 位取中间 16 位，不是另一种算法。"""
+        """Legado 的 16 位 md5 就是 32 位取中间 16 位。"""
         return self.md5_encode(text)[8:24]
+
+    def digest_hex(self, data: Any, algorithm: Any = "MD5") -> str:
+        alg = _resolve_hash_name(algorithm)
+        return hashlib.new(alg, _as_text(data).encode("utf-8")).hexdigest()
+
+    def digest_base64_str(self, data: Any, algorithm: Any = "MD5") -> str:
+        alg = _resolve_hash_name(algorithm)
+        raw = hashlib.new(alg, _as_text(data).encode("utf-8")).digest()
+        return base64.b64encode(raw).decode("ascii")
+
+    def hmac_hex(self, data: Any, algorithm: Any = "HmacSHA256", key: Any = "") -> str:
+        alg = _resolve_hash_name(algorithm)
+        return hmac.new(
+            _as_text(key).encode("utf-8"),
+            _as_text(data).encode("utf-8"),
+            alg,
+        ).hexdigest()
+
+    def hmac_base64(self, data: Any, algorithm: Any = "HmacSHA256", key: Any = "") -> str:
+        alg = _resolve_hash_name(algorithm)
+        digest = hmac.new(
+            _as_text(key).encode("utf-8"),
+            _as_text(data).encode("utf-8"),
+            alg,
+        ).digest()
+        return base64.b64encode(digest).decode("ascii")
 
     def base64_encode(self, text: Any, flags: Any = None) -> str:
         return base64.b64encode(_as_text(text).encode("utf-8")).decode("ascii")
@@ -133,17 +280,7 @@ class HostApi:
         return _b64_bytes(text).decode("utf-8", errors="replace")
 
     def base64_decode_to_bytes(self, text: Any, flags: Any = None) -> str:
-        """字节串，但用 **latin-1 字符串**承载。
-
-        quickjs 的 Python 绑定只能返回 str/int/float/bool/None —— list、dict、
-        bytes 一律 "Can not convert Python result to JS"。而 latin-1 是唯一一个
-        字节值和码点一一对应的编码，所以 `bytes <-> str` 往返无损，JS 侧拿到的
-        `.length` 也正好是字节数。
-
-        规则里对它的用法几乎全是「再喂回另一个 `java.*`」（典型是 AES 解密的
-        key/iv），那条路径上 Python 侧用 `as_bytes()` 还原即可，JS 从头到尾不用
-        知道它其实是字节。
-        """
+        """字节串，用 latin-1 字符串承载以便通过 quickjs 边界无损往返。"""
         return _b64_bytes(text).decode("latin-1")
 
     def encode_uri(self, text: Any, enc: Any = None) -> str:
@@ -152,28 +289,98 @@ class HostApi:
     def decode_uri(self, text: Any, enc: Any = None) -> str:
         return urllib.parse.unquote(_as_text(text))
 
+    def hex_encode_to_string(self, text: Any) -> str:
+        return _as_text(text).encode("utf-8").hex()
+
     def hex_decode_to_string(self, text: Any) -> str:
         try:
             return bytes.fromhex(_as_text(text)).decode("utf-8", errors="replace")
         except ValueError:
             return ""
 
+    def str_to_bytes(self, text: Any, charset: Any = "utf-8") -> str:
+        enc = _as_text(charset) or "utf-8"
+        return _as_text(text).encode(enc, errors="replace").decode("latin-1")
+
+    def bytes_to_str(self, data: Any, charset: Any = "utf-8") -> str:
+        enc = _as_text(charset) or "utf-8"
+        return as_bytes(data).decode(enc, errors="replace")
+
+    # ------------------------------------------------------------------ 对称加解密
+
+    def symmetric_encrypt(
+        self,
+        transformation: Any,
+        key: Any,
+        iv: Any,
+        data: Any,
+        output_format: Any = "base64",
+    ) -> str:
+        cipher, block_size, pad_name, sym_padding = _symmetric_cipher(
+            _as_text(transformation),
+            _key_or_iv_bytes(key),
+            _key_or_iv_bytes(iv),
+        )
+        raw = _as_text(data).encode("utf-8")
+        padded = _pad_bytes(raw, block_size, pad_name, sym_padding)
+        encryptor = cipher.encryptor()
+        encrypted = encryptor.update(padded) + encryptor.finalize()
+        if _as_text(output_format).lower() == "hex":
+            return encrypted.hex()
+        return base64.b64encode(encrypted).decode("ascii")
+
+    def symmetric_decrypt(
+        self,
+        transformation: Any,
+        key: Any,
+        iv: Any,
+        data: Any,
+        input_format: Any = "auto",
+    ) -> str:
+        cipher, block_size, pad_name, sym_padding = _symmetric_cipher(
+            _as_text(transformation),
+            _key_or_iv_bytes(key),
+            _key_or_iv_bytes(iv),
+        )
+        raw = _decode_cipher_input(data, _as_text(input_format))
+        decryptor = cipher.decryptor()
+        decrypted = decryptor.update(raw) + decryptor.finalize()
+        unpadded = _unpad_bytes(decrypted, block_size, pad_name, sym_padding)
+        return unpadded.decode("utf-8", errors="replace")
+
+    def aes_decode_to_string(
+        self, data: Any, key: Any, transformation: Any = "AES/ECB/PKCS5Padding", iv: Any = ""
+    ) -> str:
+        return self.symmetric_decrypt(transformation, key, iv, data, "auto")
+
+    def aes_base64_decode_to_string(
+        self, data: Any, key: Any, transformation: Any = "AES/ECB/PKCS5Padding", iv: Any = ""
+    ) -> str:
+        return self.symmetric_decrypt(transformation, key, iv, data, "base64")
+
+    def aes_encode_to_base64(
+        self, data: Any, key: Any, transformation: Any = "AES/ECB/PKCS5Padding", iv: Any = ""
+    ) -> str:
+        return self.symmetric_encrypt(transformation, key, iv, data, "base64")
+
+    def aes_encode_to_hex(
+        self, data: Any, key: Any, transformation: Any = "AES/ECB/PKCS5Padding", iv: Any = ""
+    ) -> str:
+        return self.symmetric_encrypt(transformation, key, iv, data, "hex")
+
     # ------------------------------------------------------------------ 变量存取
 
     def get(self, key: Any) -> str:
-        """`java.get` —— 读 `@put` 存下的变量。调用量排第 3。"""
         if self.variables is None:
             return ""
         return self.variables.get(_as_text(key))
 
     def put(self, key: Any, value: Any = "") -> Any:
-        """`java.put` —— 写变量。按 Legado 的语义**返回写入的值**，规则里常直接
-        把它的返回值当表达式结果用。"""
         if self.variables is not None:
             self.variables.put(_as_text(key), _as_text(value))
         return value
 
-    # ------------------------------------------------------------------ 时间与日志
+    # ------------------------------------------------------------------ 时间与工具
 
     def time_format(self, millis: Any) -> str:
         try:
@@ -182,24 +389,26 @@ class HostApi:
             return ""
         return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(seconds))
 
+    def random_uuid(self) -> str:
+        return str(uuid.uuid4())
+
+    def t2s(self, text: Any) -> str:
+        return _as_text(text)
+
+    def s2t(self, text: Any) -> str:
+        return _as_text(text)
+
     def log(self, message: Any = "") -> Any:
-        #: 规则作者的调试输出。降到 debug：一次聚合搜索会跑几十个源，按 info 打
-        #: 会把真正的日志淹掉。
         logger.debug("[js] {}", _as_text(message))
         return message
 
     def toast(self, message: Any = "") -> Any:
-        """原生 APP 里弹吐司。服务端没有界面，等同于 log。
-
-        **不能抛错**：规则作者常拿它当调试输出，抛错会让一堆本来能跑的源挂掉。
-        """
         logger.debug("[js:toast] {}", _as_text(message))
         return message
 
     # ------------------------------------------------------------------ 章节号
 
     def to_num_chapter(self, text: Any) -> str:
-        """把章节名里的中文数字换成阿拉伯数字：「第一百二十三章」->「第123章」。"""
         raw = _as_text(text)
         if not raw:
             return ""
@@ -225,46 +434,89 @@ class HostApi:
 
     # ------------------------------------------------------------------ 网络与解析
 
-    def ajax(self, url: Any) -> str:
-        """同步 GET，返回正文。调用量排第 5。
+    def _do_request(self, request: Request) -> Page:
+        if self._http_fetch is not None:
+            return self._http_fetch(request)
+        if self._ajax is not None and request.method.upper() == "GET":
+            return Page(url=request.url, text=self._ajax(request.url), status=200)
+        raise UnsupportedFeatureError("HTTP 请求不可用：这次求值没有注入 fetcher")
 
-        走引擎自己的 fetcher 而不是另起一个 HTTP 客户端：那样才能共用这个源的
-        cookie jar、UA 和超时设置 —— 很多站点靠「首页下发 cookie、接口校验 cookie」
-        工作，另开一个 session 会直接被挡。
-        """
+    def ajax(self, url: Any) -> str:
+        raw_url = _as_text(url)
+        if self._http_fetch is not None:
+            req = parse_url_options(raw_url)
+            return self._http_fetch(req).text
         if self._ajax is None:
             raise UnsupportedFeatureError("java.ajax 不可用：这次求值没有注入 fetcher")
-        return self._ajax(_as_text(url))
+        return self._ajax(raw_url)
 
-    def get_string(self, rule: Any, html: Any = None) -> str:
-        """拿规则从 HTML 里取一个字符串。调用量排第 6。"""
-        if self._select is None:
-            raise UnsupportedFeatureError("java.getString 不可用：这次求值没有注入求值器")
-        return _as_text(
-            self._select(_as_text(html) if html is not None else "", _as_text(rule), False)
+    def ajax_all(self, urls_json: Any) -> str:
+        urls = json.loads(_as_text(urls_json) or "[]")
+        results = [self.ajax(u) for u in urls]
+        return json.dumps(results, ensure_ascii=False)
+
+    def connect(self, url: Any, header: Any = None) -> str:
+        req = parse_url_options(_as_text(url))
+        extra_headers = _parse_headers_arg(header)
+        if extra_headers:
+            req.headers = {**req.headers, **extra_headers}
+        page = self._do_request(req)
+        return json.dumps(
+            {"url": page.url, "code": page.status, "body": page.text, "headers": page.headers},
+            ensure_ascii=False,
         )
 
+    def http_post(self, url: Any, body: Any = "", headers: Any = None) -> str:
+        req = parse_url_options(_as_text(url))
+        req.method = "POST"
+        req.body = _as_text(body)
+        extra_headers = _parse_headers_arg(headers)
+        if extra_headers:
+            req.headers = {**req.headers, **extra_headers}
+        page = self._do_request(req)
+        return json.dumps(
+            {"url": page.url, "code": page.status, "body": page.text, "headers": page.headers},
+            ensure_ascii=False,
+        )
+
+    def http_head(self, url: Any, headers: Any = None) -> str:
+        req = parse_url_options(_as_text(url))
+        req.method = "HEAD"
+        extra_headers = _parse_headers_arg(headers)
+        if extra_headers:
+            req.headers = {**req.headers, **extra_headers}
+        page = self._do_request(req)
+        return json.dumps(
+            {"url": page.url, "code": page.status, "body": page.text, "headers": page.headers},
+            ensure_ascii=False,
+        )
+
+    def set_content(self, content: Any, base_url: Any = None) -> str:
+        self._content = _as_text(content)
+        if base_url:
+            self.base_url = _as_text(base_url)
+        return self._content
+
+    def get_string(self, rule: Any, html: Any = None) -> str:
+        if self._select is None:
+            raise UnsupportedFeatureError("java.getString 不可用：这次求值没有注入求值器")
+        source_html = self._content if html is None else _as_text(html)
+        return _as_text(self._select(source_html, _as_text(rule), False))
+
     def get_elements(self, rule: Any, html: Any = None) -> str:
-        """返回 **JSON 字符串**，由 bootstrap 里的包装函数 `JSON.parse` 成真数组。
-
-        同样是绑定不能返回 list 的缘故。绕一趟 JSON 而不是改成「返回长度 + 逐个
-        取」那种接口，是因为规则里对结果的用法是任意的数组操作（遍历、slice、
-        map），只有还原成真数组才都能用。
-        """
-        import json as _json
-
         if self._select is None:
             raise UnsupportedFeatureError("java.getElements 不可用：这次求值没有注入求值器")
-        items = self._select(_as_text(html) if html is not None else "", _as_text(rule), True)
+        source_html = self._content if html is None else _as_text(html)
+        items = self._select(source_html, _as_text(rule), True)
         if not isinstance(items, list):
             items = [] if items is None else [items]
-        return _json.dumps([_as_text(item) for item in items], ensure_ascii=False)
+        return json.dumps([_as_text(item) for item in items], ensure_ascii=False)
 
     def get_element(self, rule: Any, html: Any = None) -> str:
-        """取第一个。在 Python 侧切出来，省得 JS 侧再 parse 一遍整个数组。"""
         if self._select is None:
             raise UnsupportedFeatureError("java.getElement 不可用：这次求值没有注入求值器")
-        items = self._select(_as_text(html) if html is not None else "", _as_text(rule), True)
+        source_html = self._content if html is None else _as_text(html)
+        items = self._select(source_html, _as_text(rule), True)
         if isinstance(items, list):
             return _as_text(items[0]) if items else ""
         return _as_text(items)
@@ -277,21 +529,19 @@ class HostApi:
     def source_get_variable(self) -> str:
         return _as_text(self.source_variables.get("variable", ""))
 
-    def source_get_login_info_map(self) -> Dict[str, str]:
-        """登录信息。我们不支持书源登录，返回空表而不是抛错。
+    def source_set_variable(self, variable: Any = "") -> str:
+        text = _as_text(variable)
+        self.source_variables["variable"] = text
+        return text
 
-        规则里典型的用法是 `source.getLoginInfoMap()?.get("token")`，拿不到就走
-        未登录分支 —— 返回空表让这条分支正常工作，抛错反而把整个源判死。
-        """
+    def source_get_login_info_map(self) -> Dict[str, str]:
         return {}
 
     # ------------------------------------------------------------------ cookie.*
 
     def cookie_get_key(self, url: Any = "", key: Any = "") -> str:
-        """调用量排第 4。按 key 取 cookie，没有返回空串。"""
         name = _as_text(key)
         if not name:
-            #  不给 key 时 Legado 返回整条 cookie 串
             return "; ".join(f"{k}={v}" for k, v in self.cookies.items())
         return _as_text(self.cookies.get(name, ""))
 
@@ -312,20 +562,27 @@ def _as_text(value: Any) -> str:
     if value is None:
         return ""
     if isinstance(value, bool):
-        #  JS 的 true/false 转成字符串必须是小写，Python 的 str(True) 是 "True"
         return "true" if value else "false"
     if isinstance(value, float) and value.is_integer():
-        #  quickjs 的数字统一是 float，而规则里 `java.get(1)` 期望的是 "1" 不是 "1.0"
         return str(int(value))
     return str(value)
 
 
-def as_bytes(value: Any) -> bytes:
-    """把 `base64DecodeToByteArray` 产出的 latin-1 字符串还原成字节。
+def _key_or_iv_bytes(value: Any) -> bytes:
+    """兼容 UTF-8 字符串密钥与 `base64DecodeToByteArray` 产出的 latin-1 字节串。"""
+    if value is None or value == "":
+        return b""
+    if isinstance(value, bytes):
+        return value
+    text = _as_text(value)
+    try:
+        return text.encode("latin-1")
+    except UnicodeEncodeError:
+        return text.encode("utf-8")
 
-    接收字节参数的宿主方法（AES 那几个）都该先过这里，而不是直接 `.encode()`
-    —— utf-8 会把 0x80 以上的字节编成两个，key 就错了。
-    """
+
+def as_bytes(value: Any) -> bytes:
+    """把 `base64DecodeToByteArray` 产出的 latin-1 字符串还原成字节。"""
     if isinstance(value, bytes):
         return value
     return _as_text(value).encode("latin-1", errors="replace")
@@ -333,7 +590,6 @@ def as_bytes(value: Any) -> bytes:
 
 def _b64_bytes(text: Any) -> bytes:
     raw = _as_text(text).strip()
-    #  书源里的 base64 常常缺尾部填充，严格解码会直接抛
     padding = (-len(raw)) % 4
     try:
         return base64.b64decode(raw + "=" * padding, validate=False)

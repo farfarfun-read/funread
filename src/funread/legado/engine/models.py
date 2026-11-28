@@ -53,7 +53,7 @@ class BookInfo:
 
 @dataclass
 class Chapter:
-    """目录里的一章。"""
+    """目录里的一章（含 `is_volume` 卷标，与 funread-app BookChapter 对齐）。"""
 
     index: int = 0
     name: str = ""
@@ -61,6 +61,7 @@ class Chapter:
     update_time: str = ""
     is_vip: bool = False
     is_pay: bool = False
+    is_volume: bool = False
     variables: Dict[str, str] = field(default_factory=dict)
 
 

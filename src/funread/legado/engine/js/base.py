@@ -24,6 +24,8 @@ class JsContext:
     src: str = ""
     page: int = 1
     key: str = ""
+    js_lib: str = ""
+    next_chapter_url: str = ""
     extra: Dict[str, Any] = field(default_factory=dict)
 
 

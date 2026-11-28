@@ -567,6 +567,7 @@ class ReaderService:
         chapter: Chapter,
         info: Optional[BookInfo] = None,
         book_key: str = "",
+        next_chapter_url: str = "",
     ) -> ChapterContent:
         """取章节正文。有缓存就直接返回缓存，不发请求。"""
         if book_key:
@@ -579,7 +580,13 @@ class ReaderService:
                 )
 
         spec = self._spec(url_id)
-        result = self._run(url_id, spec, lambda engine: engine.content(chapter, info=info))
+        result = self._run(
+            url_id,
+            spec,
+            lambda engine: engine.content(
+                chapter, info=info, next_chapter_url=next_chapter_url
+            ),
+        )
         if book_key:
             storage.save_cached_chapter(
                 book_key=book_key,
@@ -612,12 +619,19 @@ class ReaderService:
         cached_indices = set(
             storage.list_cached_chapter_indexes(book_key, database_url=self.database_url)
         )
-        for chapter in chapters:
+        for pos, chapter in enumerate(chapters):
             if chapter.index in cached_indices:
                 stats["cached"] += 1
                 continue
+            next_url = chapters[pos + 1].url if pos + 1 < len(chapters) else ""
             try:
-                self.content(url_id, chapter, info=info, book_key=book_key)
+                self.content(
+                    url_id,
+                    chapter,
+                    info=info,
+                    book_key=book_key,
+                    next_chapter_url=next_url,
+                )
                 cached_indices.add(chapter.index)
                 stats["downloaded"] += 1
             except Exception as exc:

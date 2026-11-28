@@ -1,34 +1,43 @@
 """书源四段流程：搜索 → 详情 → 目录 → 正文。
 
-抓取通过注入的 `Fetcher` 完成，引擎自己不碰网络，所以这整条流程能用
-`StaticFetcher` 在离线单测里跑通。
-
-三处容易写错、这里刻意写死的语义：
-
-- **相对 URL 的 base**：页内链接按 `page.url`（重定向后的最终地址）解析；
-  `searchUrl`/`exploreUrl` 按 `source.base_url` 拼 —— 采集阶段把 base_url
-  从这两个字段里剪掉了，不拼回去就发不出请求。
-- **翻页终止**：URL 重复、空结果、页数上限，三条全要。真实源里 `nextTocUrl`
-  指回自己是常态，只靠「空结果」会死循环。
-- **变量传递**：详情页 `@put` 的变量要随 `BookInfo` 带到目录和正文阶段，否则
-  「详情里 put、目录里 get」在换源或重启后全读到空。
+与 `funread-app`（`BookList.kt` / `BookInfo.kt` / `BookChapterList.kt` / `BookContent.kt`）对齐：
+- **列表前缀 `-`/`+`**：`-` 倒序，`+` 剥离前缀。
+- **搜索直跳详情兜底**：匹配 `bookUrlPattern` 或列表为空时自动按 `ruleBookInfo` 解析。
+- **目录完整语义**：支持 `preUpdateJs`、`isVolume`、`formatJs`、单页链式/多页列表 `nextTocUrl`、
+  以及笔趣阁类「顶部最新章节 + 下方正文卷」逆向去重（`reverse -> distinctBy(url) -> reverse`）。
+- **正文完整语义**：支持 `ruleContent.title` 覆盖、`next_chapter_url` 跨章翻页截断、
+  多页 `nextContentUrl`、JS 形态 `replaceRegex`、以及正文首行重复章节标题智能去重。
 """
 
-from typing import Dict, List, Optional, Sequence
+import re
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .errors import RuleEmptyError, WebViewNotSupportedError
 from .evaluator import RuleEvaluator, join_url
 from .fetch import Fetcher, Page, parse_url_options
-from .js import JsRuntime
+from .js import JsContext, JsRuntime
 from .lexer import parse_replace_regex
 from .models import BookInfo, Chapter, ChapterContent, SearchBook
 from .runtime import engine_js_runtime
 from .source import SourceSpec
 from .variables import VariableScope
 
-#  翻页上限。目录 50 页足够覆盖长篇连载；正文单章极少超过 10 页。
 MAX_TOC_PAGES = 50
 MAX_CONTENT_PAGES = 10
+
+_TITLE_NORM_RE = re.compile(r"[\s\u3000：:、,，.。!！?？\-—_()（）\[\]【】《》「」『』]+")
+
+
+def parse_rule_prefix(rule: Optional[str]) -> Tuple[str, bool]:
+    """对齐 funread-app `WebBookRuleUtils.parseRulePrefix`：
+    前导 `-` 表示倒序，前导 `+` 直接剥离，其余原样返回。
+    """
+    text = (rule or "").strip()
+    if text.startswith("-"):
+        return text[1:].strip(), True
+    if text.startswith("+"):
+        return text[1:].strip(), False
+    return text, False
 
 
 class BookSourceEngine:
@@ -44,10 +53,22 @@ class BookSourceEngine:
     ):
         self.source = source
         self.fetcher = fetcher
-        #  没传就按可用性挑：装了 quickjs 真执行，没装是 Null（显式报错）。见 runtime.py
         self.js = js or engine_js_runtime(fetcher, source.base_url)
         self.allow_web_view = allow_web_view
         self.variables = VariableScope()
+
+    def _source_context(self, extra: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        ctx: Dict[str, Any] = {
+            "source": {
+                "key": self.source.url,
+                "name": self.source.name,
+                "variables": self.source.variables,
+            },
+            "js_lib": self.source.js_lib,
+        }
+        if extra:
+            ctx.update(extra)
+        return ctx
 
     # ------------------------------------------------------------------ 抓取
 
@@ -55,15 +76,10 @@ class BookSourceEngine:
         self,
         raw_url: str,
         *,
-        context: Optional[Dict] = None,
+        context: Optional[Dict[str, Any]] = None,
         base: str = "",
         variables: Optional[Dict[str, str]] = None,
     ) -> Page:
-        """解析 URL 选项 → 展开模板 → 发请求。
-
-        `variables` 必须传进来：目录/正文的 URL 里可以有 `@get:{}`，拿的是详情页
-        `@put` 下的值。少了这一路，带变量的翻页 URL 会展开成空串。
-        """
         scope = self._evaluator(
             "",
             base_url=base or self.source.base_url,
@@ -90,28 +106,28 @@ class BookSourceEngine:
         content,
         *,
         base_url: str,
-        context: Optional[Dict] = None,
+        context: Optional[Dict[str, Any]] = None,
         variables: Optional[VariableScope] = None,
     ) -> RuleEvaluator:
         return RuleEvaluator(
             content,
             base_url=base_url,
             js=self.js,
-            context=context or {},
+            context=self._source_context(context),
             variables=variables if variables is not None else self.variables.child(),
         )
 
     # ------------------------------------------------------------------ 搜索
 
     def search(self, keyword: str, page: int = 1) -> List[SearchBook]:
-        """关键词搜索。返回已过滤掉「没名字/没链接」的条目。"""
+        """关键词搜索。支持直跳详情页兜底、`-` 倒序与 `bookUrl` 去重。"""
         if not self.source.search_url.strip():
             raise RuleEmptyError("该源没有 searchUrl", source_url=self.source.url)
         context = {"key": keyword, "page": page}
         results: List[SearchBook] = []
         for raw_url in self.source.search_urls:
             page_obj = self._fetch(raw_url, context=context)
-            results.extend(self._parse_book_list(page_obj, "ruleSearch", context))
+            results.extend(self._parse_book_list(page_obj, "ruleSearch", context, is_search=True))
             if results:
                 break
         return results
@@ -121,14 +137,68 @@ class BookSourceEngine:
         context = {"key": "", "page": page}
         page_obj = self._fetch(raw_url, context=context)
         group = "ruleExplore" if self.source.has_rule("ruleExplore", "bookList") else "ruleSearch"
-        return self._parse_book_list(page_obj, group, context)
+        return self._parse_book_list(page_obj, group, context, is_search=False)
 
-    def _parse_book_list(self, page: Page, group: str, context: Dict) -> List[SearchBook]:
-        scope = self._evaluator(page.text, base_url=page.url, context=context)
-        list_rule = self.source.rule(group, "bookList")
-        rows = scope.rows(list_rule) if list_rule.strip() else [scope]
+    def _parse_detail_as_search_book(
+        self, page: Page, context: Dict[str, Any]
+    ) -> Optional[SearchBook]:
+        """搜索直接重定向到详情页时，复用 `ruleBookInfo` 产出单条 SearchBook。"""
+        rules = self.source.group_rules("ruleBookInfo")
+        if not rules:
+            return None
+        scope = self._evaluator(
+            page.text,
+            base_url=page.url,
+            context={**context, "src": page.text},
+        )
+        narrowed = scope.scope(rules.get("init", ""))
+        if narrowed is not None:
+            scope = narrowed
+        name = scope.string(rules.get("name"))
+        if not name.strip():
+            return None
+        return SearchBook(
+            name=name,
+            author=scope.string(rules.get("author")),
+            book_url=page.url,
+            kind=scope.string(rules.get("kind")),
+            word_count=scope.string(rules.get("wordCount")),
+            last_chapter=scope.string(rules.get("lastChapter")),
+            intro=scope.string(rules.get("intro")),
+            cover_url=scope.url(rules.get("coverUrl")),
+            source_url=self.source.url,
+            source_name=self.source.name,
+            variables=scope.variables.snapshot(),
+        )
+
+    def _parse_book_list(
+        self,
+        page: Page,
+        group: str,
+        context: Dict[str, Any],
+        *,
+        is_search: bool = False,
+    ) -> List[SearchBook]:
+        # 对齐 BookList.kt：搜索命中 bookUrlPattern 直接按详情页解析
+        if is_search and self.source.book_url_pattern:
+            try:
+                if re.fullmatch(self.source.book_url_pattern, page.url):
+                    direct = self._parse_detail_as_search_book(page, context)
+                    return [direct] if direct is not None else []
+            except re.error:
+                pass
+
+        scope = self._evaluator(
+            page.text,
+            base_url=page.url,
+            context={**context, "src": page.text},
+        )
+        raw_list_rule = self.source.rule(group, "bookList")
+        list_rule, reverse = parse_rule_prefix(raw_list_rule)
+        rows = scope.rows(list_rule) if list_rule else [scope]
 
         books: List[SearchBook] = []
+        seen_urls: set[str] = set()
         for row in rows:
             book = SearchBook(
                 name=row.string(self.source.rule(group, "name")),
@@ -143,18 +213,23 @@ class BookSourceEngine:
                 source_name=self.source.name,
                 variables=row.variables.local(),
             )
-            if book.is_usable:
+            if book.is_usable and book.book_url not in seen_urls:
+                seen_urls.add(book.book_url)
                 books.append(book)
+
+        if not books and is_search and not self.source.book_url_pattern:
+            direct = self._parse_detail_as_search_book(page, context)
+            if direct is not None:
+                return [direct]
+
+        if reverse:
+            books.reverse()
         return books
 
     # ------------------------------------------------------------------ 详情
 
     def book_info(self, book: SearchBook) -> BookInfo:
-        """书籍详情。
-
-        Legado 的行为：搜索结果已经给全字段时可以跳过详情页请求。这里保守一些 ——
-        只有在**没有任何 ruleBookInfo 规则**时才跳过，因为 tocUrl 往往只有详情页才给。
-        """
+        """书籍详情。"""
         info = BookInfo(
             name=book.name,
             author=book.author,
@@ -174,13 +249,14 @@ class BookSourceEngine:
             return info
 
         page = self._fetch(book.book_url, base=self.source.base_url, variables=book.variables)
+        book_ctx = {"name": info.name, "author": info.author, "bookUrl": info.book_url, "variables": info.variables}
         scope = self._evaluator(
             page.text,
             base_url=page.url,
+            context={"book": book_ctx, "src": page.text},
             variables=self.variables.child(book.variables),
         )
 
-        #  `init` 是预处理规则：把作用域收缩到详情区块，没命中就留在整页上。
         narrowed = scope.scope(rules.get("init", ""))
         if narrowed is not None:
             scope = narrowed
@@ -199,55 +275,160 @@ class BookSourceEngine:
 
     # ------------------------------------------------------------------ 目录
 
+    def _parse_toc_page(
+        self,
+        page: Page,
+        rules: Dict[str, str],
+        list_rule: str,
+        info: BookInfo,
+        *,
+        get_next_urls: bool = True,
+        run_pre_update_js: bool = False,
+    ) -> Tuple[List[Chapter], List[str]]:
+        book_ctx = {
+            "name": info.name,
+            "author": info.author,
+            "bookUrl": info.book_url,
+            "tocUrl": info.toc_url,
+            "variables": info.variables,
+        }
+        scope = self._evaluator(
+            page.text,
+            base_url=page.url,
+            context={"book": book_ctx, "src": page.text},
+            variables=self.variables.child(info.variables),
+        )
+        if run_pre_update_js:
+            pre_js = (rules.get("preUpdateJs") or "").strip()
+            if pre_js:
+                self._eval_standalone_js(
+                    pre_js,
+                    base_url=page.url,
+                    result=page.text,
+                    src=page.text,
+                    variables=scope.variables,
+                    book=book_ctx,
+                )
+
+        rows = scope.rows(list_rule)
+        next_urls: List[str] = []
+        next_rule = (rules.get("nextTocUrl") or "").strip()
+        if get_next_urls and next_rule:
+            for item in scope.urls(next_rule):
+                if item and item != page.url and item not in next_urls:
+                    next_urls.append(item)
+
+        format_js = (rules.get("formatJs") or "").strip()
+        chapters: List[Chapter] = []
+        for idx, row in enumerate(rows):
+            name = row.string(rules.get("chapterName"))
+            if not name.strip():
+                continue
+            is_volume = row.flag(rules.get("isVolume"))
+            url = row.url(rules.get("chapterUrl"))
+            if not url:
+                url = f"{name}{idx}" if is_volume else page.url
+            if format_js:
+                formatted = self._eval_standalone_js(
+                    format_js,
+                    base_url=page.url,
+                    result=name,
+                    title=name,
+                    variables=row.variables,
+                    book=book_ctx,
+                    chapter={"index": idx, "title": name, "url": url, "isVolume": is_volume},
+                )
+                if formatted is not None and str(formatted).strip():
+                    name = str(formatted).strip()
+            chapters.append(
+                Chapter(
+                    index=idx,
+                    name=name,
+                    url=url,
+                    update_time=row.string(rules.get("updateTime")),
+                    is_vip=row.flag(rules.get("isVip")),
+                    is_pay=row.flag(rules.get("isPay")),
+                    is_volume=is_volume,
+                    variables=row.variables.local(),
+                )
+            )
+        return chapters, next_urls
+
     def toc(self, info: BookInfo) -> List[Chapter]:
-        """章节目录，含 `nextTocUrl` 翻页。"""
+        """章节目录：对齐 `BookChapterList.kt`（`-` 倒序、`isVolume`、`preUpdateJs`、`formatJs`、
+        多页列表/链式 `nextTocUrl`、逆向去重与重编号）。
+        """
         rules = self.source.group_rules("ruleToc")
-        list_rule = rules.get("chapterList", "")
-        if not list_rule.strip():
+        raw_list_rule = rules.get("chapterList", "")
+        list_rule, reverse = parse_rule_prefix(raw_list_rule)
+        if not list_rule:
             raise RuleEmptyError("该源没有 ruleToc.chapterList", source_url=self.source.url)
 
-        chapters: List[Chapter] = []
-        next_url = info.toc_url or info.book_url
-        seen: set = set()
+        first_url = info.toc_url or info.book_url
+        if not first_url:
+            return []
 
-        for _ in range(MAX_TOC_PAGES):
-            if not next_url or next_url in seen:
-                break
-            seen.add(next_url)
-            page = self._fetch(next_url, base=self.source.base_url, variables=info.variables)
-            scope = self._evaluator(
-                page.text,
-                base_url=page.url,
-                variables=self.variables.child(info.variables),
-            )
-            rows = scope.rows(list_rule)
-            if not rows:
-                break
-            for row in rows:
-                name = row.string(rules.get("chapterName"))
-                url = row.url(rules.get("chapterUrl")) or page.url
-                if not name.strip():
-                    continue
-                chapters.append(
-                    Chapter(
-                        index=len(chapters),
-                        name=name,
-                        url=url,
-                        update_time=row.string(rules.get("updateTime")),
-                        is_vip=row.flag(rules.get("isVip")),
-                        is_pay=row.flag(rules.get("isPay")),
-                        variables=row.variables.local(),
+        seen: set[str] = {first_url}
+        first_page = self._fetch(first_url, base=self.source.base_url, variables=info.variables)
+        seen.add(first_page.url)
+        chapters, next_urls = self._parse_toc_page(
+            first_page,
+            rules,
+            list_rule,
+            info,
+            get_next_urls=True,
+            run_pre_update_js=True,
+        )
+
+        if chapters:
+            if len(next_urls) == 1:
+                # 单一「下一页」链接：链式顺序翻页（上限 MAX_TOC_PAGES）
+                next_url = next_urls[0]
+                pages_fetched = 1
+                while next_url and next_url not in seen and pages_fetched < MAX_TOC_PAGES:
+                    seen.add(next_url)
+                    pages_fetched += 1
+                    page = self._fetch(next_url, base=self.source.base_url, variables=info.variables)
+                    seen.add(page.url)
+                    page_chapters, page_next = self._parse_toc_page(
+                        page, rules, list_rule, info, get_next_urls=True
                     )
-                )
-            next_rule = rules.get("nextTocUrl", "")
-            next_url = scope.url(next_rule) if next_rule.strip() else ""
+                    if not page_chapters:
+                        break
+                    chapters.extend(page_chapters)
+                    next_url = page_next[0] if page_next else ""
+            elif len(next_urls) > 1:
+                # 首页直接列出全部后续分卷/分页 URL（对齐 BookChapterList.kt else 分支）
+                pages_fetched = 1
+                for extra_url in next_urls:
+                    if not extra_url or extra_url in seen or pages_fetched >= MAX_TOC_PAGES:
+                        continue
+                    seen.add(extra_url)
+                    pages_fetched += 1
+                    page = self._fetch(extra_url, base=self.source.base_url, variables=info.variables)
+                    seen.add(page.url)
+                    page_chapters, _ = self._parse_toc_page(
+                        page, rules, list_rule, info, get_next_urls=False
+                    )
+                    chapters.extend(page_chapters)
 
-        return chapters
+        return _finalize_chapters(chapters, reverse=reverse)
 
     # ------------------------------------------------------------------ 正文
 
-    def content(self, chapter: Chapter, *, info: Optional[BookInfo] = None) -> ChapterContent:
-        """章节正文，含 `nextContentUrl` 翻页与 `replaceRegex` 净化。"""
+    def content(
+        self,
+        chapter: Chapter,
+        *,
+        info: Optional[BookInfo] = None,
+        next_chapter_url: str = "",
+    ) -> ChapterContent:
+        """章节正文：对齐 `BookContent.kt`（卷标短路、`title` 覆盖、`next_chapter_url` 跨章截断、
+        多页 `nextContentUrl`、JS/正则 `replaceRegex`、首行重复标题去重）。
+        """
+        if chapter.is_volume:
+            return ChapterContent(text="", title=chapter.name, url=chapter.url)
+
         rules = self.source.group_rules("ruleContent")
         content_rule = rules.get("content", "")
         if not content_rule.strip():
@@ -255,41 +436,234 @@ class BookSourceEngine:
 
         inherited = dict(info.variables) if info else {}
         inherited.update(chapter.variables)
+        book_ctx = (
+            {
+                "name": info.name,
+                "author": info.author,
+                "bookUrl": info.book_url,
+                "tocUrl": info.toc_url,
+                "variables": inherited,
+            }
+            if info
+            else {"variables": inherited}
+        )
+        chapter_ctx = {
+            "index": chapter.index,
+            "title": chapter.name,
+            "url": chapter.url,
+            "isVolume": chapter.is_volume,
+        }
 
+        title = chapter.name
         pages: List[str] = []
-        next_url = chapter.url
-        seen: set = set()
-        last_next = ""
+        first_url = chapter.url
+        if not first_url:
+            return ChapterContent(text="", title=title, url="")
 
-        for _ in range(MAX_CONTENT_PAGES):
-            if not next_url or next_url in seen:
-                break
-            seen.add(next_url)
-            page = self._fetch(next_url, base=self.source.base_url, variables=inherited)
-            scope = self._evaluator(
-                page.text,
-                base_url=page.url,
-                context={"title": chapter.name},
-                variables=self.variables.child(inherited),
-            )
-            text = scope.string(content_rule)
-            if text.strip():
-                pages.append(text)
-            next_rule = rules.get("nextContentUrl", "")
-            next_url = scope.url(next_rule) if next_rule.strip() else ""
-            last_next = next_url
+        seen: set[str] = {first_url}
+        first_page = self._fetch(first_url, base=self.source.base_url, variables=inherited)
+        seen.add(first_page.url)
+        norm_next_chapter = (
+            join_url(first_page.url, next_chapter_url) if next_chapter_url else ""
+        )
+
+        first_scope = self._evaluator(
+            first_page.text,
+            base_url=first_page.url,
+            context={
+                "title": title,
+                "src": first_page.text,
+                "book": book_ctx,
+                "chapter": chapter_ctx,
+                "next_chapter_url": norm_next_chapter,
+            },
+            variables=self.variables.child(inherited),
+        )
+
+        # 对齐 BookContent.kt：ruleContent.title 覆盖章节名
+        title_rule = (rules.get("title") or "").strip()
+        if title_rule:
+            extracted_title = first_scope.string(title_rule).strip()
+            if extracted_title:
+                title = extracted_title
+                chapter_ctx["title"] = title
+
+        first_text = first_scope.string(content_rule)
+        if first_text.strip():
+            pages.append(first_text)
+
+        next_rule = (rules.get("nextContentUrl") or "").strip()
+        next_urls = (
+            [u for u in first_scope.urls(next_rule) if u and u not in seen]
+            if next_rule
+            else []
+        )
+        last_next = next_urls[0] if next_urls else ""
+
+        if len(next_urls) == 1:
+            next_url = next_urls[0]
+            pages_fetched = 1
+            while next_url and next_url not in seen and pages_fetched < MAX_CONTENT_PAGES:
+                if norm_next_chapter and join_url(first_page.url, next_url) == norm_next_chapter:
+                    break
+                seen.add(next_url)
+                pages_fetched += 1
+                page = self._fetch(next_url, base=self.source.base_url, variables=inherited)
+                seen.add(page.url)
+                scope = self._evaluator(
+                    page.text,
+                    base_url=page.url,
+                    context={
+                        "title": title,
+                        "src": page.text,
+                        "book": book_ctx,
+                        "chapter": chapter_ctx,
+                        "next_chapter_url": norm_next_chapter,
+                    },
+                    variables=self.variables.child(inherited),
+                )
+                text = scope.string(content_rule)
+                if text.strip():
+                    pages.append(text)
+                page_next = scope.urls(next_rule) if next_rule else []
+                next_url = page_next[0] if page_next else ""
+                last_next = next_url
+        elif len(next_urls) > 1:
+            pages_fetched = 1
+            for extra_url in next_urls:
+                if not extra_url or extra_url in seen or pages_fetched >= MAX_CONTENT_PAGES:
+                    continue
+                if norm_next_chapter and join_url(first_page.url, extra_url) == norm_next_chapter:
+                    continue
+                seen.add(extra_url)
+                pages_fetched += 1
+                page = self._fetch(extra_url, base=self.source.base_url, variables=inherited)
+                seen.add(page.url)
+                scope = self._evaluator(
+                    page.text,
+                    base_url=page.url,
+                    context={
+                        "title": title,
+                        "src": page.text,
+                        "book": book_ctx,
+                        "chapter": chapter_ctx,
+                        "next_chapter_url": norm_next_chapter,
+                    },
+                    variables=self.variables.child(inherited),
+                )
+                text = scope.string(content_rule)
+                if text.strip():
+                    pages.append(text)
 
         body = "\n".join(pages)
-        for spec in parse_replace_regex(rules.get("replaceRegex", "")):
-            body = spec.apply(body)
+        replace_rule = (rules.get("replaceRegex") or "").strip()
+        if replace_rule:
+            if replace_rule.startswith("@js:") or "<js>" in replace_rule.lower():
+                replaced = self._eval_standalone_js(
+                    replace_rule,
+                    base_url=first_page.url,
+                    result=body,
+                    title=title,
+                    variables=first_scope.variables,
+                    book=book_ctx,
+                    chapter=chapter_ctx,
+                    next_chapter_url=norm_next_chapter,
+                )
+                if replaced is not None:
+                    body = str(replaced)
+            else:
+                for spec in parse_replace_regex(replace_rule):
+                    body = spec.apply(body)
 
+        cleaned = _tidy_content(body)
+        cleaned = _strip_duplicate_title(cleaned, title)
         return ChapterContent(
-            text=_tidy_content(body),
-            title=chapter.name,
+            text=cleaned,
+            title=title,
             url=chapter.url,
             pages=pages,
             next_url=last_next,
         )
+
+    def _eval_standalone_js(
+        self,
+        rule: str,
+        *,
+        base_url: str,
+        result: Any,
+        variables: VariableScope,
+        title: str = "",
+        src: str = "",
+        book: Optional[Dict[str, Any]] = None,
+        chapter: Optional[Dict[str, Any]] = None,
+        next_chapter_url: str = "",
+    ) -> Any:
+        script = rule.strip()
+        if script.startswith("@js:"):
+            script = script[4:].strip()
+        elif "<js>" in script.lower():
+            match = re.search(r"<js>(.*?)</js>", script, flags=re.IGNORECASE | re.DOTALL)
+            if match:
+                script = match.group(1).strip()
+        if not script:
+            return result
+        ctx = JsContext(
+            base_url=base_url,
+            result=result,
+            variables=variables,
+            book=book,
+            chapter=chapter,
+            source={
+                "key": self.source.url,
+                "name": self.source.name,
+                "variables": self.source.variables,
+            },
+            title=title,
+            src=src,
+            js_lib=self.source.js_lib,
+            next_chapter_url=next_chapter_url,
+        )
+        return self.js.eval(script, ctx)
+
+
+def _finalize_chapters(chapters: List[Chapter], *, reverse: bool) -> List[Chapter]:
+    """对齐 `BookChapterList.kt`：
+    - 正序目录（`reverse=False`）：逆序去重再反转，保留正文卷里最后一次出现的位置
+      （自然剔除笔趣阁等站点顶部的「最新 12 章」重复预览区）。
+    - 倒序目录（`reverse=True`，规则以 `-` 开头）：保留首次出现再反转为正序。
+    - 最终统一从 0 重编号 `chapter.index`。
+    """
+    if not chapters:
+        return []
+    ordered = list(chapters)
+    if not reverse:
+        ordered.reverse()
+    deduped: List[Chapter] = []
+    seen_urls: set[str] = set()
+    for ch in ordered:
+        if ch.url in seen_urls:
+            continue
+        seen_urls.add(ch.url)
+        deduped.append(ch)
+    deduped.reverse()
+    for idx, ch in enumerate(deduped):
+        ch.index = idx
+    return deduped
+
+
+def _strip_duplicate_title(text: str, title: str) -> str:
+    """若正文首行与章节标题一致（忽略空白与常见标点），去掉重复首行。"""
+    if not text or not title:
+        return text
+    lines = text.split("\n")
+    if len(lines) < 2:
+        return text
+    norm_title = _TITLE_NORM_RE.sub("", title).lower()
+    norm_first = _TITLE_NORM_RE.sub("", lines[0]).lower()
+    if norm_title and norm_first == norm_title:
+        rest = "\n".join(lines[1:]).lstrip("\n")
+        return rest if rest else text
+    return text
 
 
 def _tidy_content(text: str) -> str:
@@ -318,16 +692,20 @@ def pick_best(books: Sequence[SearchBook], name: str, author: str = "") -> Optio
             score += 2
         elif target_name and target_name in book.name:
             score += 1
-        if target_author and book.author.strip() == target_author:
+        if target_author and target_author == book.author.strip():
             score += 2
+        elif target_author and target_author in book.author:
+            score += 1
         if score > best_score:
-            best, best_score = book, score
+            best_score = score
+            best = book
     return best
 
 
 __all__ = [
+    "BookSourceEngine",
     "MAX_CONTENT_PAGES",
     "MAX_TOC_PAGES",
-    "BookSourceEngine",
+    "parse_rule_prefix",
     "pick_best",
 ]

@@ -293,7 +293,10 @@ class StaticFetcher:
         self.requests.append(request)
         if request.url not in self._pages:
             raise FetchError(f"StaticFetcher 里没有这个 URL：{request.url}")
-        return Page(url=request.url, text=self._pages[request.url], status=200)
+        entry = self._pages[request.url]
+        if isinstance(entry, Page):
+            return entry
+        return Page(url=request.url, text=entry, status=200)
 
 
 __all__ = [

@@ -403,6 +403,8 @@ class RuleEvaluator:
             src=self._context.get("src", ""),
             page=int(self._context.get("page", 1) or 1),
             key=str(self._context.get("key", "")),
+            js_lib=str(self._context.get("js_lib", "") or ""),
+            next_chapter_url=str(self._context.get("next_chapter_url", "") or ""),
         )
 
 
