@@ -9,6 +9,7 @@
   多页 `nextContentUrl`、JS 形态 `replaceRegex`、以及正文首行重复章节标题智能去重。
 """
 
+import html as html_lib
 import re
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -200,15 +201,40 @@ class BookSourceEngine:
         books: List[SearchBook] = []
         seen_urls: set[str] = set()
         for row in rows:
+            # 对齐 BookList.kt：先提取 name/author/kind/... 并写入 book 上下文，最后再求值 bookUrl，
+            # 否则像 `bookUrl: "...?resourceId={{book.kind}}"` 这种依赖先前字段的源会拿到空串。
+            book_ctx: Dict[str, Any] = {
+                "origin": self.source.url,
+                "originName": self.source.name,
+                "variables": {},
+            }
+            row._context = {**row._context, "book": book_ctx}
+            name = row.string(self.source.rule(group, "name"))
+            book_ctx["name"] = name
+            author = row.string(self.source.rule(group, "author"))
+            book_ctx["author"] = author
+            kind = row.string(self.source.rule(group, "kind"))
+            book_ctx["kind"] = kind
+            word_count = row.string(self.source.rule(group, "wordCount"))
+            book_ctx["wordCount"] = word_count
+            last_chapter = row.string(self.source.rule(group, "lastChapter"))
+            book_ctx["lastChapter"] = last_chapter
+            intro = row.string(self.source.rule(group, "intro"))
+            book_ctx["intro"] = intro
+            cover_url = row.url(self.source.rule(group, "coverUrl"))
+            book_ctx["coverUrl"] = cover_url
+            book_url = row.url(self.source.rule(group, "bookUrl"))
+            book_ctx["bookUrl"] = book_url
+
             book = SearchBook(
-                name=row.string(self.source.rule(group, "name")),
-                author=row.string(self.source.rule(group, "author")),
-                book_url=row.url(self.source.rule(group, "bookUrl")),
-                kind=row.string(self.source.rule(group, "kind")),
-                word_count=row.string(self.source.rule(group, "wordCount")),
-                last_chapter=row.string(self.source.rule(group, "lastChapter")),
-                intro=row.string(self.source.rule(group, "intro")),
-                cover_url=row.url(self.source.rule(group, "coverUrl")),
+                name=name,
+                author=author,
+                book_url=book_url,
+                kind=kind,
+                word_count=word_count,
+                last_chapter=last_chapter,
+                intro=intro,
+                cover_url=cover_url,
                 source_url=self.source.url,
                 source_name=self.source.name,
                 variables=row.variables.local(),
@@ -249,7 +275,20 @@ class BookSourceEngine:
             return info
 
         page = self._fetch(book.book_url, base=self.source.base_url, variables=book.variables)
-        book_ctx = {"name": info.name, "author": info.author, "bookUrl": info.book_url, "variables": info.variables}
+        book_ctx = {
+            "name": info.name,
+            "author": info.author,
+            "bookUrl": info.book_url,
+            "tocUrl": info.toc_url,
+            "kind": info.kind,
+            "wordCount": info.word_count,
+            "lastChapter": info.last_chapter,
+            "intro": info.intro,
+            "coverUrl": info.cover_url,
+            "origin": self.source.url,
+            "originName": self.source.name,
+            "variables": info.variables,
+        }
         scope = self._evaluator(
             page.text,
             base_url=page.url,
@@ -262,14 +301,22 @@ class BookSourceEngine:
             scope = narrowed
 
         info.name = scope.string(rules.get("name"), default=info.name)
+        book_ctx["name"] = info.name
         info.author = scope.string(rules.get("author"), default=info.author)
+        book_ctx["author"] = info.author
         info.kind = scope.string(rules.get("kind"), default=info.kind)
+        book_ctx["kind"] = info.kind
         info.word_count = scope.string(rules.get("wordCount"), default=info.word_count)
+        book_ctx["wordCount"] = info.word_count
         info.last_chapter = scope.string(rules.get("lastChapter"), default=info.last_chapter)
+        book_ctx["lastChapter"] = info.last_chapter
         info.intro = scope.string(rules.get("intro"), default=info.intro)
+        book_ctx["intro"] = info.intro
         info.cover_url = scope.url(rules.get("coverUrl")) or info.cover_url
+        book_ctx["coverUrl"] = info.cover_url
         info.can_rename = scope.flag(rules.get("canReName"))
         info.toc_url = scope.url(rules.get("tocUrl")) or page.url
+        book_ctx["tocUrl"] = info.toc_url
         info.variables = scope.variables.snapshot()
         return info
 
@@ -290,6 +337,13 @@ class BookSourceEngine:
             "author": info.author,
             "bookUrl": info.book_url,
             "tocUrl": info.toc_url,
+            "kind": info.kind,
+            "wordCount": info.word_count,
+            "lastChapter": info.last_chapter,
+            "intro": info.intro,
+            "coverUrl": info.cover_url,
+            "origin": self.source.url,
+            "originName": self.source.name,
             "variables": info.variables,
         }
         scope = self._evaluator(
@@ -442,6 +496,13 @@ class BookSourceEngine:
                 "author": info.author,
                 "bookUrl": info.book_url,
                 "tocUrl": info.toc_url,
+                "kind": info.kind,
+                "wordCount": info.word_count,
+                "lastChapter": info.last_chapter,
+                "intro": info.intro,
+                "coverUrl": info.cover_url,
+                "origin": self.source.url,
+                "originName": self.source.name,
                 "variables": inherited,
             }
             if info
@@ -556,6 +617,7 @@ class BookSourceEngine:
                     pages.append(text)
 
         body = "\n".join(pages)
+        body = _format_html_content(body)
         replace_rule = (rules.get("replaceRegex") or "").strip()
         if replace_rule:
             if replace_rule.startswith("@js:") or "<js>" in replace_rule.lower():
@@ -664,6 +726,34 @@ def _strip_duplicate_title(text: str, title: str) -> str:
         rest = "\n".join(lines[1:]).lstrip("\n")
         return rest if rest else text
     return text
+
+
+_HTML_SCRIPT_STYLE_RE = re.compile(
+    r"<(script|style)\b[^>]*>.*?</\1>", flags=re.IGNORECASE | re.DOTALL
+)
+_HTML_BLOCK_BREAK_RE = re.compile(
+    r"</?(?:br|p|div|li|tr|h[1-6]|blockquote|section|article)\b[^>]*>",
+    flags=re.IGNORECASE,
+)
+_HTML_TAG_RE = re.compile(r"</?[a-zA-Z][^>]*>")
+
+
+def _format_html_content(text: str) -> str:
+    """对齐 funread-app `HtmlFormatter`：把 `@html` 规则取出的正文 HTML 转为干净纯文本段落。
+
+    若正文不含 HTML 标签/常见实体，则原样返回（不伤及纯文本里的 `<`/`>` 符号）。
+    """
+    if not text:
+        return ""
+    if "<" in text and _HTML_TAG_RE.search(text):
+        cleaned = _HTML_SCRIPT_STYLE_RE.sub("", text)
+        cleaned = _HTML_BLOCK_BREAK_RE.sub("\n", cleaned)
+        cleaned = _HTML_TAG_RE.sub("", cleaned)
+    else:
+        cleaned = text
+    if "&" in cleaned:
+        cleaned = html_lib.unescape(cleaned)
+    return cleaned.replace("\xa0", " ")
 
 
 def _tidy_content(text: str) -> str:

@@ -309,13 +309,20 @@ def document_value(text: str, *, fragment: bool = False) -> RuleValue:
 
 
 def xpath_select(items: Tuple, expression: str) -> Optional[RuleValue]:
-    """XPath 方言：结果可能是元素，也可能是属性/文本（字符串）。"""
+    """XPath 方言：结果可能是元素，也可能是属性/文本（字符串）。
+
+    对齐 Legado（JsoupXpath）：当作用域已经收缩到子元素（如 `chapterList` 的行元素）时，
+    前导 `//` / `/` 应相对当前元素求值（`.//...`），而不是回到整页根节点把全页属性都捞出来。
+    """
     collected: List[Any] = []
     for element in items:
         if not _is_element(element):
             continue
+        expr = expression
+        if element.getparent() is not None and expr.startswith("/"):
+            expr = "." + expr
         try:
-            collected.extend(element.xpath(expression))
+            collected.extend(element.xpath(expr))
         except Exception as exc:
             raise RuleSyntaxError(f"XPath 表达式无法求值：{expression!r}") from exc
     if not collected:

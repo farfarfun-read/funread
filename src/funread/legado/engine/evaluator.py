@@ -374,9 +374,24 @@ class RuleEvaluator:
             return str(env["key"])
         if stripped == "page":
             return str(env["page"])
+        if stripped.startswith("book."):
+            book_map = self._context.get("book")
+            if isinstance(book_map, dict):
+                field = stripped[5:]
+                if field in book_map:
+                    return str(book_map[field] or "")
+        if stripped.startswith("chapter."):
+            chapter_map = self._context.get("chapter")
+            if isinstance(chapter_map, dict):
+                field = stripped[8:]
+                if field in chapter_map:
+                    return str(chapter_map[field] or "")
         if stripped.startswith("@@"):
             #  Legado 模板里的规则插值（如 `{{@@a.0@href##chapter##book}}`），不是 JS
             return self.string(stripped[2:])
+        if stripped.startswith("@") and not stripped.lower().startswith("@js:"):
+            #  单 `@` 规则插值（如 `{{@.w_txt li.4@textNodes}}`），同样是选择器而非 JS
+            return self.string(stripped[1:])
         if stripped.startswith(("$.", "$[")):
             #  Legado 模板里的 JSON 取值（如 `{{$.bookId}}`、`{{$.creator.user_id}}`）
             if self._value.backend is JSON_BACKEND:
@@ -392,9 +407,18 @@ class RuleEvaluator:
         return None if computed is None else str(computed)
 
     def _js_context(self) -> JsContext:
+        # 对齐 Legado：当当前作用域是 HTML 元素（例如列表行 `//li/a`）直接进 `<js>` 时，
+        # `result` 应是元素的 outerHtml（`Element.toString()`），否则 `result.match(/>(.*?)</)` 必炸。
+        if self._value.items and self._value.backend is HTML_BACKEND:
+            raw_parts = HTML_BACKEND.extract(
+                self._value.items, Extractor(kind="outerHtml"), self._base_url
+            )
+            js_result: Any = "\n".join(raw_parts)
+        else:
+            js_result = self._value.as_string() if self._value.items else None
         return JsContext(
             base_url=self._base_url,
-            result=self._value.as_string() if self._value.items else None,
+            result=js_result,
             variables=self._variables,
             book=self._context.get("book"),
             chapter=self._context.get("chapter"),
@@ -409,18 +433,25 @@ class RuleEvaluator:
 
 
 def join_url(base_url: str, url: str) -> str:
-    """相对 URL 补全。空串、data:、javascript: 原样返回。"""
-    url = (url or "").strip()
-    if not url:
+    """相对 URL 补全（保留尾部 Legado `,{"method":...}` 选项，防止 urljoin 把 JSON 编码破坏）。"""
+    from .fetch import split_url_options
+
+    raw = (url or "").strip()
+    if not raw:
         return ""
-    if url.startswith(("http://", "https://", "data:", "javascript:", "mailto:")):
-        return url
-    if url.startswith("//"):
+    bare_url, opt_str = split_url_options(raw)
+    suffix = f",{opt_str}" if opt_str else ""
+    target = bare_url.strip()
+    if not target:
+        return raw
+    if target.startswith(("http://", "https://", "data:", "javascript:", "mailto:")):
+        return f"{target}{suffix}"
+    if target.startswith("//"):
         scheme = urlsplit(base_url).scheme or "https"
-        return f"{scheme}:{url}"
+        return f"{scheme}:{target}{suffix}"
     if not base_url:
-        return url
-    return urljoin(base_url, url)
+        return f"{target}{suffix}"
+    return f"{urljoin(base_url, target)}{suffix}"
 
 
 def source_base_url(source_url: str) -> str:

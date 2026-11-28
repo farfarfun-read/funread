@@ -355,3 +355,91 @@ def test_js_http_post_connect_get_overload_and_set_content():
     assert recorded[0].method == "POST"
     assert recorded[0].headers.get("X-Test") == "1"
     assert recorded[1].method == "GET"
+
+
+def test_real_source_patterns_book_kind_xpath_outerhtml_htmlformatter_and_single_at():
+    """回归测试真实书源里踩到的 5 类高频坑：
+    1. `bookUrl` / `tocUrl` 引用前面刚提出来的 `{{book.kind}}` 及 JS `book.kind`
+    2. 列表行 `//li/a` 直接进 `<js>` 时 `result` 必须是 outerHtml + 子元素 `//@href` 相对作用域
+    3. `@html` 正文经 HtmlFormatter 转为干净段落，不再把 `<p><br>&nbsp;` 露给阅读器
+    4. `{{@.cls@text}}` 单 `@` 模板规则插值不误送给 JS
+    5. JS 侧 `result.toArray()` / `size()` 兼容
+    """
+    pytest.importorskip("quickjs")
+
+    # 1. 松鹤庭沐优形态：kind 先提取，bookUrl/tocUrl/chapterUrl 复用 book.kind
+    qq_source = load_source(
+        {
+            "bookSourceUrl": BASE,
+            "searchUrl": "/s?q={{key}}",
+            "ruleSearch": {
+                "bookList": "$.items[*]",
+                "name": "$.title",
+                "kind": "$.groupID##.*_##",
+                "bookUrl": f"{BASE}/info?id={{{{book.kind}}}}",
+            },
+            "ruleBookInfo": {
+                "kind": "$.rid",
+                "tocUrl": f"{BASE}/toc?bid={{{{book.kind}}}}",
+            },
+            "ruleToc": {
+                "chapterList": "$.rows[*]",
+                "chapterName": "$.name",
+                "chapterUrl": (
+                    '$.cid@js:let opt={"method":"POST","body":JSON.stringify({bid:book.kind,cid:result})};'
+                    f'"{BASE}/read,"+JSON.stringify(opt)'
+                ),
+            },
+            "ruleContent": {"content": "$.body"},
+        }
+    )
+    pages = {
+        f"{BASE}/s?q=诡秘": '{"items":[{"title":"诡秘之主","groupID":"g_9988"}]}',
+        f"{BASE}/info?id=9988": '{"rid":"9988"}',
+        f"{BASE}/toc?bid=9988": '{"rows":[{"name":"第一章","cid":"1"}]}',
+        f"{BASE}/read": '{"body":"痛！\\n好痛！"}',
+    }
+    qq_engine = BookSourceEngine(qq_source, StaticFetcher(pages))
+    found = qq_engine.search("诡秘")
+    assert len(found) == 1 and found[0].book_url == f"{BASE}/info?id=9988"
+    info = qq_engine.book_info(found[0])
+    assert info.toc_url == f"{BASE}/toc?bid=9988"
+    chs = qq_engine.toc(info)
+    assert len(chs) == 1 and '"bid":"9988"' in chs[0].url
+    body = qq_engine.content(chs[0], info=info)
+    assert body.text == "痛！\n好痛！"
+
+    # 2. 黑岩形态：//li/a 行进 <js> 取 outerHtml，//@href 仅取当前行
+    heiyan_source = load_source(
+        {
+            "bookSourceUrl": BASE,
+            "ruleToc": {
+                "chapterList": "//li/a",
+                "chapterName": "<js>(/isvip/.test(String(result))?'VIP:':'') + String(result).match(/>(.*?)</)[1]</js>",
+                "chapterUrl": "//@href<js>'https://novel.test/c/' + result.match(/\\d+$/)[0]</js>",
+            },
+            "ruleContent": {"content": "id.c@html"},
+        }
+    )
+    heiyan_toc = '<ul><li><a class="isvip" href="/x/101">初章</a></li><li><a href="/x/102">次章</a></li></ul>'
+    heiyan_ch = '<div id="c"><p>&nbsp;&nbsp;第一段<br/>第二段</p><script>bad()</script></div>'
+    heiyan_engine = BookSourceEngine(
+        heiyan_source,
+        StaticFetcher({f"{BASE}/t": heiyan_toc, f"{BASE}/c/101": heiyan_ch}),
+    )
+    h_chs = heiyan_engine.toc(BookInfo(toc_url=f"{BASE}/t"))
+    assert [(c.name, c.url) for c in h_chs] == [
+        ("VIP:初章", f"{BASE}/c/101"),
+        ("次章", f"{BASE}/c/102"),
+    ]
+    h_content = heiyan_engine.content(h_chs[0])
+    assert h_content.text == "第一段\n第二段"
+
+    # 3. 单 @ 模板插值 & toArray() 兼容
+    from funread.legado.engine import RuleEvaluator
+
+    ev = RuleEvaluator('<div class="w"><span>甲</span></div>', base_url=BASE)
+    assert ev.template("prefix-{{@.w span@text}}") == "prefix-甲"
+    runtime = default_js_runtime("quickjs")
+    assert runtime.eval('result.toArray().length', JsContext(result="a\nb\nc")) == 3
+
