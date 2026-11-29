@@ -32,24 +32,22 @@ logger = getLogger("funread")
 ORG_REPOS = [
     ("funsecret", "farfarfun/funsecret"),
     ("fundrive", "farfarfun/fundrive"),
-    ("funread", "farfarfun/funread"),
+    ("funread", "farfarfun-read/funread"),
 ]
 
-# 注意：订阅源必须指向 funread-cache 里实际生成的快照文件
-# （funread/legado/snapshot/lasted/funread.json），不存在的
-# funread/legado/rss/rss-main.json 会导致导入页链接全部失效（#743）。
+# 永久固定主订阅源地址（纯 GitHub 托管，不再维护 Gitee / GitLink 镜像）
 RSS_SOURCES = [
     {
-        "label": "github",
-        "href": "yuedu://rssSource/importonline?src=https://github.com/farfarfun-read/funread-cache/raw/master/funread/legado/snapshot/lasted/funread.json",
+        "label": "FunRead App",
+        "href": "funread://import/rssSource?src=https://farfarfun-read.github.io/funread-cache/dist/entry.json",
     },
     {
-        "label": "gitee",
-        "href": "yuedu://rssSource/importonline?src=https://gitee.com/farfarfun/funread-cache/raw/master/funread/legado/snapshot/lasted/funread.json",
+        "label": "开源阅读 (Legado)",
+        "href": "legado://import/rssSource?src=https://farfarfun-read.github.io/funread-cache/dist/entry.json",
     },
     {
-        "label": "gitlink",
-        "href": "yuedu://rssSource/importonline?src=https://gitlink.org.cn/farfarfun/funread-cache/raw/master/funread/legado/snapshot/lasted/funread.json",
+        "label": "GitHub Raw",
+        "href": "legado://import/rssSource?src=https://raw.githubusercontent.com/farfarfun-read/funread-cache/master/dist/entry.json",
     },
 ]
 
@@ -58,8 +56,6 @@ class BuildInfoSection:
     def generate_build_repo(self, category: str, repo: str) -> None:
         with li(category + ":"):
             a("github", href=f"https://github.com/{repo}")
-            a("gitee", href=f"https://gitee.com/{repo}")
-            a("gitlink", href=f"https://gitlink.org.cn/{repo}")
 
     def generate_org(self) -> None:
         build_type_div = div()
@@ -141,26 +137,26 @@ class SourceReportBuilder:
             th("文件")
             th("源个数")
             th("大小")
-            th("github")
-            th("gitee")
+            th("FunRead 导入")
+            th("阅读(Legado) 导入")
 
     def fill_table_data(self, file: dict[str, Any]) -> None:
+        import_kind = (
+            "bookSource"
+            if str(self.context.source_type).lower() in ("book", "booksource")
+            else "rssSource"
+        )
+        raw_url = f"https://raw.githubusercontent.com/{self.context.repo_str}/master/{file['fid']}"
         data_tr = tr()
         data_tr += td(file["name"])
         data_tr += td(self.extract_source_count(file))
         data_tr += td(self.format_file_size(file.get("size", 0)))
-        github_link = td()
-        github_link += a(
-            "github",
-            href=f"yuedu://{self.context.source_type}/importonline?src=https://github.com/{self.context.repo_str}/raw/master/{file['fid']}",
-        )
-        data_tr += github_link
-        gitee_link = td()
-        gitee_link += a(
-            "gitee",
-            href=f"yuedu://{self.context.source_type}/importonline?src=https://gitee.com/{self.context.repo_str}/raw/master/{file['fid']}",
-        )
-        data_tr += gitee_link
+        funread_link = td()
+        funread_link += a("FunRead", href=f"funread://import/{import_kind}?src={raw_url}")
+        data_tr += funread_link
+        legado_link = td()
+        legado_link += a("Legado", href=f"legado://import/{import_kind}?src={raw_url}")
+        data_tr += legado_link
 
     def generate_table(self) -> None:
         result_div = div(id="test case result")

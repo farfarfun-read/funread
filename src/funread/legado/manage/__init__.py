@@ -1,6 +1,16 @@
 """Legado manage package."""
 
-from .publish import UpdateEntrance, UpdateRssTask
+from .publish import (
+    GitHubPublisher,
+    PublishConfig,
+    PublishReport,
+    SnapshotBundle,
+    SnapshotPreview,
+    build_publish_snapshot,
+    is_github_publish_configured,
+    preview_publish_snapshot,
+    resolve_publish_config,
+)
 from .source import (
     SOURCE_STATUS_AVAILABLE,
     SOURCE_STATUS_BLACKLISTED,
@@ -36,10 +46,17 @@ __all__ = [
     "SourceDetailRecord",
     "SourceIndexRecord",
     "SourceListRecord",
+    "GitHubPublisher",
+    "PublishConfig",
+    "PublishReport",
+    "SnapshotBundle",
+    "SnapshotPreview",
     "SyncLocalSourceRecordsTask",
-    "UpdateEntrance",
-    "UpdateRssTask",
     "add_source_detail_url",
+    "build_publish_snapshot",
+    "is_github_publish_configured",
+    "preview_publish_snapshot",
+    "resolve_publish_config",
     "add_source_list_url",
     "get_session_factory",
     "init_source_db",

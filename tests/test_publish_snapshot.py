@@ -1,0 +1,217 @@
+"""Tests for B-side static subscription snapshot builder and incremental GitHubPublisher."""
+
+from __future__ import annotations
+
+import json
+from datetime import datetime, timezone
+from pathlib import Path
+
+from funread.legado.manage.publish import (
+    ENTRY_SCHEMA_VERSION,
+    GitHubPublisher,
+    PublishConfig,
+    build_publish_snapshot,
+    preview_publish_snapshot,
+)
+from funread.legado.reader import (
+    SourceRegistry,
+    record_source_test,
+    set_source_manual_lock,
+    storage,
+)
+
+
+def _book_rule(idx: int, *, with_explore: bool = False) -> dict:
+    base = {
+        "bookSourceName": f"示例书源-{idx}",
+        "bookSourceUrl": f"https://book-{idx}.example.com",
+        "searchUrl": "/search?q={{key}}",
+        "lastUpdateTime": 1700000000 + idx,
+        "ruleSearch": {
+            "bookList": "class.item",
+            "name": "tag.h3@text",
+            "bookUrl": "tag.a@href",
+        },
+        "ruleBookInfo": {"tocUrl": "id.toc@href"},
+        "ruleToc": {"chapterList": "class.chap", "chapterName": "text", "chapterUrl": "href"},
+        "ruleContent": {"content": "id.content@text"},
+    }
+    if with_explore:
+        base["exploreUrl"] = "玄幻::/xuanhuan"
+        base["ruleExplore"] = {"bookList": "class.exp", "name": "a@text", "bookUrl": "a@href"}
+    return base
+
+
+def _rss_rule(idx: int) -> dict:
+    return {
+        "sourceName": f"示例订阅-{idx}",
+        "sourceUrl": f"https://rss-{idx}.example.com/feed",
+        "ruleArticles": "class.post",
+        "ruleTitle": "tag.a@text",
+        "ruleLink": "tag.a@href",
+    }
+
+
+def _seed_pool(tmp_path: Path) -> str:
+    db_url = f"sqlite:///{tmp_path / 'publish.db'}"
+    book_reg = SourceRegistry(
+        cache_root=str(tmp_path / "hubs"), source_type="book", database_url=db_url
+    )
+    rss_reg = SourceRegistry(
+        cache_root=str(tmp_path / "hubs"), source_type="rss", database_url=db_url
+    )
+    book_reg.ingest(
+        [
+            [
+                _book_rule(1, with_explore=True),
+                _book_rule(2, with_explore=False),
+                _book_rule(3, with_explore=True),
+            ]
+        ],
+        origin_label="seed",
+    )
+    rss_reg.ingest([[_rss_rule(1), _rss_rule(2)]], origin_label="seed")
+
+    book_prefs = storage.list_source_prefs("book", database_url=db_url)
+    rss_prefs = storage.list_source_prefs("rss", database_url=db_url)
+    # 1 号书源实测通过 + 人工锁定；2 号书源实测通过；3 号未测试
+    record_source_test("book", book_prefs[0].url_id, ok=True, database_url=db_url)
+    set_source_manual_lock("book", book_prefs[0].url_id, True, database_url=db_url)
+    record_source_test("book", book_prefs[1].url_id, ok=True, database_url=db_url)
+    record_source_test("rss", rss_prefs[0].url_id, ok=True, database_url=db_url)
+    return db_url
+
+
+def test_build_and_preview_publish_snapshot(tmp_path: Path):
+    db_url = _seed_pool(tmp_path)
+    cfg = PublishConfig(repo="farfarfun-read/funread-cache", branch="master", dist_dir="dist")
+
+    preview = preview_publish_snapshot(database_url=db_url, publish_config=cfg)
+    assert preview.total_book_sources == 3
+    assert preview.total_rss_sources == 2
+    assert preview.entry_url == "https://farfarfun-read.github.io/funread-cache/dist/entry.json"
+    counts = {b.key: b.source_count for b in preview.buckets}
+    assert counts["book_verified"] == 2
+    assert counts["book_locked"] == 1
+    assert counts["book_explore"] == 2
+    assert counts["book_all"] == 3
+    assert counts["rss_verified"] == 1
+    assert counts["rss_all"] == 2
+
+    # 故意设置 max_items_per_part=2，验证全量书源（3条）切分为 2 片
+    bundle = build_publish_snapshot(
+        database_url=db_url,
+        publish_config=cfg,
+        max_items_per_part=2,
+        now=datetime(2026, 11, 29, 10, 0, tzinfo=timezone.utc),
+    )
+    assert "entry.json" in bundle.files
+    assert "manifest.json" in bundle.files
+    assert "index.html" in bundle.files
+    assert "book/all/part-001.json" in bundle.files
+    assert "book/all/part-002.json" in bundle.files
+    assert "book/verified/index.html" in bundle.files
+    assert "catalogs/book-verified.json" in bundle.files
+    assert "catalogs/meta.json" in bundle.files
+    assert "assets/logo.svg" in bundle.files
+
+    # 验证 entry.json 固定主入口（sourceUrl 永久锁定，无 gitee 死链）
+    entry = json.loads(bundle.files["entry.json"].decode("utf-8"))
+    assert len(entry) == 1
+    assert entry[0]["sourceUrl"] == cfg.entry_url
+    assert entry[0]["ruleArticles"] == "$.items[*]"
+    assert "gitee.com" not in entry[0]["sortUrl"]
+    assert "catalogs/book-verified.json" in entry[0]["sortUrl"]
+    assert "catalogs/meta.json" in entry[0]["sortUrl"]
+
+    # 验证导出规则已清洗 lastUpdateTime 并打上 FunRead 分组，且人工锁定源排在首位
+    verified_part1 = json.loads(bundle.files["book/verified/part-001.json"].decode("utf-8"))
+    assert len(verified_part1) == 2
+    assert verified_part1[0]["bookSourceName"] == "示例书源-1"
+    assert "lastUpdateTime" not in verified_part1[0]
+    assert "FunRead·精选" in verified_part1[0]["bookSourceGroup"]
+
+    # 验证 HTML 页同时包含 FunRead 与 Legado 双端导入支持及自更新横幅
+    portal_html = bundle.files["index.html"].decode("utf-8")
+    assert "funread://import/" in portal_html
+    assert "legado://import/" in portal_html
+    assert "update-banner" in portal_html
+    assert "gitee" not in portal_html.lower()
+    assert f"?sv={ENTRY_SCHEMA_VERSION}" in portal_html
+
+    # 可正常落盘检查
+    out_dir = bundle.write_to(tmp_path / "dist")
+    assert (out_dir / "entry.json").is_file()
+    assert (out_dir / "manifest.json").is_file()
+
+
+class _FakeDrive:
+    def __init__(self, legacy_tree: dict[str, tuple[list[dict], list[dict]]] | None = None):
+        self.uploads: list[tuple[str, bytes]] = []
+        self.deleted: list[str] = []
+        self._legacy_tree = legacy_tree or {}
+
+    def upload_file(self, *, filepath, fid, filename, content, commit_message=None):
+        remote_path = f"{fid}/{filename}" if fid else filename
+        self.uploads.append((remote_path, content))
+        return True
+
+    def delete(self, fid: str) -> bool:
+        self.deleted.append(fid)
+        return True
+
+    def get_file_list(self, fid: str):
+        return self._legacy_tree.get(fid, ([], []))[0]
+
+    def get_dir_list(self, fid: str):
+        return self._legacy_tree.get(fid, ([], []))[1]
+
+
+def test_github_publisher_incremental_diff_stale_and_legacy_cleanup(tmp_path: Path, monkeypatch):
+    db_url = _seed_pool(tmp_path)
+    cfg = PublishConfig(repo="farfarfun-read/funread-cache", branch="master", dist_dir="dist")
+    bundle = build_publish_snapshot(
+        database_url=db_url,
+        publish_config=cfg,
+        now=datetime(2026, 11, 29, 10, 0, tzinfo=timezone.utc),
+    )
+
+    # 模拟远端已有大部分未变文件 + 一个过期旧分片 book/all/part-099.json
+    remote_files = dict(bundle.manifest["files"])
+    remote_files["book/all/part-099.json"] = {"sha256": "deadbeef", "size": 10}
+    # 模拟仅 book/all/part-001.json 的 sha256 发生变化
+    remote_files["book/all/part-001.json"] = {"sha256": "old-sha", "size": 10}
+
+    fake_drive = _FakeDrive(
+        legacy_tree={
+            "funread": (
+                [],
+                [{"fid": "funread/legado"}],
+            ),
+            "funread/legado": (
+                [{"fid": "funread/legado/funread.json"}],
+                [],
+            ),
+        }
+    )
+    pub = GitHubPublisher(publish_config=cfg, drive=fake_drive)
+    monkeypatch.setattr(pub, "fetch_remote_manifest", lambda: {"files": remote_files})
+
+    progress_events: list[tuple[int, int, str]] = []
+    report = pub.publish(
+        bundle,
+        force=False,
+        cleanup_legacy=True,
+        on_progress=lambda d, t, msg: progress_events.append((d, t, msg)),
+    )
+
+    # 只上传变化的分片 + 最后的 manifest.json
+    uploaded_paths = [p for p, _ in fake_drive.uploads]
+    assert uploaded_paths == ["dist/book/all/part-001.json", "dist/manifest.json"]
+    assert report.uploaded == 2
+    assert report.skipped == len(bundle.files) - 2
+    assert report.deleted == 1
+    assert report.legacy_deleted == 1
+    assert "dist/book/all/part-099.json" in fake_drive.deleted
+    assert "funread/legado/funread.json" in fake_drive.deleted
+    assert len(progress_events) >= 2

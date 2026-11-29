@@ -45,10 +45,14 @@ def test_report_contains_a_row_per_json_file_with_import_links():
     assert "<html>" in html and "gridtable" in html
     assert "book-0001.json" in html and "readme.txt" not in html
     assert (
-        "yuedu://bookSource/importonline?src=https://github.com/farfarfun/funread-cache/raw/master/f1"
+        "funread://import/bookSource?src=https://raw.githubusercontent.com/farfarfun/funread-cache/master/f1"
         in html
     )
-    assert "https://gitee.com/farfarfun/funread-cache/raw/master/f1" in html
+    assert (
+        "legado://import/bookSource?src=https://raw.githubusercontent.com/farfarfun/funread-cache/master/f1"
+        in html
+    )
+    assert "gitee.com" not in html
     assert "2.0 KB" in html and ">12<" in html
     assert "Build Information" in html
 

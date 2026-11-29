@@ -19,16 +19,17 @@ import pytest
 
 import funread.legado.manage.download.reporting.builder as builder_module
 
-EXPECTED_SNAPSHOT_PATH = "funread/legado/snapshot/lasted/funread.json"
-STALE_SNAPSHOT_PATH = "funread/legado/rss/rss-main.json"
+EXPECTED_SNAPSHOT_PATH = "dist/entry.json"
+STALE_SNAPSHOT_PATH = "funread/legado/snapshot/lasted/funread.json"
 
 
 def test_rss_sources_point_to_existing_snapshot_file() -> None:
-    """RSS_SOURCES 里每个订阅源链接都应指向实际产出的快照文件。"""
+    """RSS_SOURCES 里每个订阅源链接都应指向新的固定入口 dist/entry.json，且不再包含 Gitee/旧路径。"""
     assert builder_module.RSS_SOURCES, "RSS_SOURCES 不应为空"
     for source in builder_module.RSS_SOURCES:
         assert EXPECTED_SNAPSHOT_PATH in source["href"], source
         assert STALE_SNAPSHOT_PATH not in source["href"], source
+        assert "gitee.com" not in source["href"], source
 
 
 @contextmanager
@@ -63,8 +64,7 @@ def _fundrive_import_blocked():
     ("module_path", "class_name"),
     [
         ("funread.legado.manage.download.context", "SourceBuildContext"),
-        ("funread.legado.manage.publish.entrance", "UpdateEntrance"),
-        ("funread.legado.manage.publish.rss", "UpdateRssTask"),
+        ("funread.legado.manage.publish.github", "GitHubPublisher"),
     ],
 )
 def test_module_imports_cleanly_without_fundrive(module_path: str, class_name: str) -> None:
@@ -82,8 +82,7 @@ def test_module_imports_cleanly_without_fundrive(module_path: str, class_name: s
     "module_path",
     [
         "funread.legado.manage.download.context",
-        "funread.legado.manage.publish.entrance",
-        "funread.legado.manage.publish.rss",
+        "funread.legado.manage.publish.github",
     ],
 )
 def test_constructing_without_fundrive_raises_clear_import_error(module_path: str) -> None:
@@ -93,8 +92,7 @@ def test_constructing_without_fundrive_raises_clear_import_error(module_path: st
         try:
             class_name = {
                 "funread.legado.manage.download.context": "SourceBuildContext",
-                "funread.legado.manage.publish.entrance": "UpdateEntrance",
-                "funread.legado.manage.publish.rss": "UpdateRssTask",
+                "funread.legado.manage.publish.github": "GitHubPublisher",
             }[module_path]
             target_cls = getattr(module, class_name)
             with pytest.raises(ImportError, match="funread\\[publish\\]"):

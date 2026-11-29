@@ -1,166 +1,17 @@
-"""补充覆盖发布与合并/校验任务入口的公开 API。
+"""覆盖合并/校验任务入口的 config 解析容错路径。
 
-针对 farfarfun/todo-list#742 finding 6 指出的测试缺口：
-``funread.legado.manage.publish`` 下的 ``UpdateEntrance``/``UpdateRssTask``、
-以及 ``MergeSourceTask``/``CheckSourceStatusTask`` 这两个要解析数据库地址与缓存
-根目录的任务入口类，此前都没有单元测试覆盖。它们现在走
+``MergeSourceTask``/``CheckSourceStatusTask`` 解析数据库地址与缓存根目录时走
 ``funread.base.config`` 的 ``resolve_database_url``/``resolve_cache_root``
-而不是直读 funsecret —— 直读会绕过 config.toml 与进程内 override 两层。
-所有用例都通过 monkeypatch 隔离真实网络调用与远端存储。
+而不是直读 funsecret。静态订阅发布器 ``SnapshotBuilder`` / ``GitHubPublisher``
+的完整测试见 ``tests/test_publish_snapshot.py``。
 """
 
 import funsecret
 import pytest
 
 import funread.base.config as config
-import funread.legado.manage.publish.entrance as entrance_module
-import funread.legado.manage.publish.rss as rss_module
 import funread.legado.manage.source.check.task as check_module
 import funread.legado.manage.source.merge.task as merge_module
-
-
-class _FakeResponse:
-    def __init__(self, payload):
-        self._payload = payload
-
-    def raise_for_status(self):
-        return None
-
-    def json(self):
-        return self._payload
-
-
-class _FakeGithubDrive:
-    """记录调用参数的假 GithubDrive，避免真实网络/远端存储访问。"""
-
-    def __init__(self):
-        self.login_calls = []
-        self.uploaded = []
-        self.dir_list = []
-
-    def login(self, *args, **kwargs):
-        self.login_calls.append((args, kwargs))
-
-    def get_dir_list(self, dir_path):
-        return self.dir_list
-
-    def upload_file(self, **kwargs):
-        self.uploaded.append(kwargs)
-
-
-# ---------------------------------------------------------------------------
-# UpdateEntrance（publish/entrance.py）
-# ---------------------------------------------------------------------------
-
-
-def test_update_entrance_logs_into_funread_cache(monkeypatch):
-    fake_drive = _FakeGithubDrive()
-    monkeypatch.setattr(entrance_module, "GithubDrive", lambda: fake_drive)
-
-    entrance = entrance_module.UpdateEntrance()
-
-    assert entrance.drive is fake_drive
-    assert fake_drive.login_calls == [
-        ((), {"repo_owner": "farfarfun-read", "repo_name": "funread-cache", "branch": "master"})
-    ]
-
-
-def test_update_entrance_random_icon_returns_fetched_url(monkeypatch):
-    fake_drive = _FakeGithubDrive()
-    monkeypatch.setattr(entrance_module, "GithubDrive", lambda: fake_drive)
-    monkeypatch.setattr(
-        entrance_module.requests,
-        "get",
-        lambda *a, **k: _FakeResponse([{"url": "https://cat.example/pic.png"}]),
-    )
-
-    entrance = entrance_module.UpdateEntrance()
-
-    assert entrance.random_icon() == "https://cat.example/pic.png"
-
-
-def test_update_entrance_run_updates_book_then_main(monkeypatch):
-    fake_drive = _FakeGithubDrive()
-    fake_drive.dir_list = [{"name": "demo", "fid": "demo/0001"}]
-    monkeypatch.setattr(entrance_module, "GithubDrive", lambda: fake_drive)
-    monkeypatch.setattr(
-        entrance_module.requests,
-        "get",
-        lambda *a, **k: _FakeResponse([{"url": "https://cat.example/pic.png"}]),
-    )
-
-    entrance = entrance_module.UpdateEntrance()
-    entrance.run()
-
-    uploaded_filenames = [item["filename"] for item in fake_drive.uploaded]
-    assert uploaded_filenames == ["source.json", "funread.json"]
-
-
-# ---------------------------------------------------------------------------
-# UpdateRssTask（publish/rss.py）
-# ---------------------------------------------------------------------------
-
-
-def test_update_rss_task_logs_into_configured_repo(monkeypatch):
-    fake_drive = _FakeGithubDrive()
-    monkeypatch.setattr(rss_module, "GithubDrive", lambda: fake_drive)
-
-    task = rss_module.UpdateRssTask(repo="farfarfun-read/funread-cache")
-
-    assert fake_drive.login_calls == [(("farfarfun-read/funread-cache",), {})]
-    assert task.repo == "farfarfun-read/funread-cache"
-
-
-def test_update_rss_task_random_icon_falls_back_after_retries(monkeypatch):
-    fake_drive = _FakeGithubDrive()
-    monkeypatch.setattr(rss_module, "GithubDrive", lambda: fake_drive)
-
-    def _always_fail(*args, **kwargs):
-        raise rss_module.requests.RequestException("boom")
-
-    monkeypatch.setattr(rss_module.requests, "get", _always_fail)
-
-    task = rss_module.UpdateRssTask()
-
-    assert task.random_icon(retries=2) == rss_module.DEFAULT_ICON_URL
-
-
-def test_update_rss_task_update_main_uploads_aggregated_config(monkeypatch):
-    fake_drive = _FakeGithubDrive()
-    monkeypatch.setattr(rss_module, "GithubDrive", lambda: fake_drive)
-    monkeypatch.setattr(
-        rss_module.requests,
-        "get",
-        lambda *a, **k: _FakeResponse([{"url": "https://cat.example/pic.png"}]),
-    )
-
-    task = rss_module.UpdateRssTask()
-    task.update_main()
-
-    assert len(fake_drive.uploaded) == 1
-    upload = fake_drive.uploaded[0]
-    assert upload["git_path"] == "funread/legado/snapshot/lasted/funread.json"
-    assert upload["content"][0]["sourceName"] == "funread"
-
-
-def test_update_rss_task_update_book_propagates_and_logs_on_failure(monkeypatch, caplog):
-    fake_drive = _FakeGithubDrive()
-
-    def _boom(**kwargs):
-        raise RuntimeError("upload failed")
-
-    fake_drive.upload_file = _boom
-    monkeypatch.setattr(rss_module, "GithubDrive", lambda: fake_drive)
-    monkeypatch.setattr(
-        rss_module.requests,
-        "get",
-        lambda *a, **k: _FakeResponse([{"url": "https://cat.example/pic.png"}]),
-    )
-
-    task = rss_module.UpdateRssTask()
-    with pytest.raises(RuntimeError, match="upload failed"):
-        task.update_book()
-
 
 # ---------------------------------------------------------------------------
 # MergeSourceTask / CheckSourceStatusTask 的 read_secret 容错路径
