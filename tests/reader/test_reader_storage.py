@@ -620,3 +620,55 @@ def test_reset_scores_clears_the_samples(db):
     row = storage.list_source_prefs("rss", database_url=db)[0]
     assert (row.test_count, row.test_ok_count, row.last_test_at) == (0, 0, None)
     assert row.last_test_ok is None
+
+
+def test_added_columns_ddl_is_postgresql_compatible(tmp_path, monkeypatch):
+    """PostgreSQL 拒绝 BOOLEAN DEFAULT 0/1（DatatypeMismatch）与 DATETIME 类型。"""
+    for table, columns in storage._ADDED_COLUMNS.items():
+        for name, ddl in columns:
+            upper = ddl.upper()
+            assert "DATETIME" not in upper, f"{table}.{name} 不能使用 DATETIME（PostgreSQL 不支持）"
+            if "BOOLEAN" in upper:
+                assert "DEFAULT 0" not in upper, f"{table}.{name} 布尔默认值必须用 FALSE"
+                assert "DEFAULT 1" not in upper, f"{table}.{name} 布尔默认值必须用 TRUE"
+
+    # 同时验证旧版缺少 has_explore / manual_locked 列的 reader_source_prefs 可就地迁移
+    monkeypatch.setattr(storage, "_INITIALIZED_DATABASES", set())
+    url = f"sqlite:///{tmp_path / 'pre-merge.db'}"
+    storage.init_reader_db(database_url=url)
+    session_factory = storage.get_session_factory(url)
+    with session_factory() as session:
+        session.execute(text("DROP TABLE reader_source_prefs"))
+        session.execute(
+            text(
+                "CREATE TABLE reader_source_prefs ("
+                " source_type VARCHAR(32) NOT NULL,"
+                " url_id INTEGER NOT NULL,"
+                " name VARCHAR(255) NOT NULL DEFAULT '',"
+                " enabled BOOLEAN NOT NULL DEFAULT TRUE,"
+                " weight INTEGER NOT NULL DEFAULT 0,"
+                " is_complete BOOLEAN NOT NULL DEFAULT FALSE,"
+                " needs_js BOOLEAN NOT NULL DEFAULT FALSE,"
+                " fail_count INTEGER NOT NULL DEFAULT 0,"
+                " last_ok_at TIMESTAMP NULL,"
+                " last_error VARCHAR(1024) NULL,"
+                " created_at TIMESTAMP NOT NULL,"
+                " updated_at TIMESTAMP NOT NULL,"
+                " PRIMARY KEY (source_type, url_id)"
+                ")"
+            )
+        )
+        session.execute(
+            text(
+                "INSERT INTO reader_source_prefs (source_type, url_id, name, created_at, updated_at)"
+                " VALUES ('book', 1, '旧源', '2026-01-01 00:00:00', '2026-01-01 00:00:00')"
+            )
+        )
+        session.commit()
+
+    monkeypatch.setattr(storage, "_INITIALIZED_DATABASES", set())
+    storage.init_reader_db(database_url=url)
+    rows = storage.list_source_prefs("book", database_url=url)
+    assert len(rows) == 1
+    assert rows[0].has_explore is False
+    assert rows[0].manual_locked is False

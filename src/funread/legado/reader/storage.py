@@ -345,17 +345,17 @@ _ADDED_COLUMNS = {
     "reader_source_prefs": [
         ("enabled_override", "BOOLEAN NULL"),
         ("source_json", "JSON NULL"),
-        ("has_explore", "BOOLEAN NOT NULL DEFAULT 0"),
+        ("has_explore", "BOOLEAN NOT NULL DEFAULT FALSE"),
         ("test_count", "INTEGER NOT NULL DEFAULT 0"),
         ("test_ok_count", "INTEGER NOT NULL DEFAULT 0"),
         ("last_test_at", "TIMESTAMP NULL"),
         ("last_test_ok", "BOOLEAN NULL"),
-        ("manual_locked", "BOOLEAN NOT NULL DEFAULT 0"),
+        ("manual_locked", "BOOLEAN NOT NULL DEFAULT FALSE"),
     ],
     "reader_shelf": [
         ("group", "VARCHAR(128) NOT NULL DEFAULT ''"),
         ("chapter_count", "INTEGER NOT NULL DEFAULT 0"),
-        ("last_checked_at", "DATETIME NULL"),
+        ("last_checked_at", "TIMESTAMP NULL"),
         ("last_check_error", "VARCHAR(512) NULL"),
     ],
 }
