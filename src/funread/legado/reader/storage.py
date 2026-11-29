@@ -36,6 +36,7 @@ from sqlalchemy import (
     Integer,
     String,
     Text,
+    UniqueConstraint,
     case,
     cast,
     delete,
@@ -64,7 +65,7 @@ class ReaderBase(DeclarativeBase):
 
 
 #: 当前阅读端 schema 版本号，配合 `ReaderSchemaVersion` 追踪迁移历史。
-READER_SCHEMA_VERSION = 2
+READER_SCHEMA_VERSION = 3
 
 
 class ReaderSchemaVersion(ReaderBase):
@@ -115,6 +116,54 @@ class ReaderSourcePref(ReaderBase):
     last_test_ok: Mapped[Optional[bool]] = mapped_column(Boolean, nullable=True)
     last_ok_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
     last_error: Mapped[Optional[str]] = mapped_column(String(1024), nullable=True)
+    #: 人工锁定：置真后采集管线永远不自动覆盖 `source_json`，新版本只进入候选池等待比对。
+    manual_locked: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("0")
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, default=utcnow, onupdate=utcnow, nullable=False
+    )
+
+
+class ReaderSourceCandidate(ReaderBase):
+    """采集或导入产生的候选规则版本，按 `(source_type, url_id, semantic_md5)` 去重。
+
+    和 `reader_source_prefs`（当前生效单版本）分离，解决三个 B 端核心问题：
+    1. 采集新列表时保留同站点的多份候选，不再丢弃或盲目覆盖好源；
+    2. 每次晋升/合并前自动把旧生效规则入库留痕，支持随时一键回滚；
+    3. 每个候选独立记录 L1 实测探测结果，支持并排赛马择优与 L2 字段补全。
+    """
+
+    __tablename__ = "reader_source_candidates"
+    __table_args__ = (
+        UniqueConstraint(
+            "source_type",
+            "url_id",
+            "semantic_md5",
+            name="uq_reader_source_candidates_semantic",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    source_type: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    url_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    semantic_md5: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    name: Mapped[str] = mapped_column(String(255), nullable=False, default="")
+    origin_label: Mapped[str] = mapped_column(String(255), nullable=False, default="")
+    source_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
+    is_complete: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    needs_js: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    has_explore: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    quality_score: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    #: `"pending"`（待处理）| `"promoted"`（当前生效）| `"merged"`（已合成历史）| `"rejected"`（已忽略）
+    status: Mapped[str] = mapped_column(String(24), nullable=False, default="pending", index=True)
+    probe_ok: Mapped[Optional[bool]] = mapped_column(Boolean, nullable=True)
+    probe_stage: Mapped[str] = mapped_column(String(32), nullable=False, default="")
+    probe_elapsed_ms: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    probe_summary: Mapped[str] = mapped_column(String(512), nullable=False, default="")
+    probe_error: Mapped[str] = mapped_column(String(1024), nullable=False, default="")
+    probed_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, default=utcnow, onupdate=utcnow, nullable=False
@@ -301,6 +350,7 @@ _ADDED_COLUMNS = {
         ("test_ok_count", "INTEGER NOT NULL DEFAULT 0"),
         ("last_test_at", "TIMESTAMP NULL"),
         ("last_test_ok", "BOOLEAN NULL"),
+        ("manual_locked", "BOOLEAN NOT NULL DEFAULT 0"),
     ],
     "reader_shelf": [
         ("group", "VARCHAR(128) NOT NULL DEFAULT ''"),
@@ -400,7 +450,7 @@ def _record_schema_version(engine) -> None:
             session.add(
                 ReaderSchemaVersion(
                     version=READER_SCHEMA_VERSION,
-                    description="user_scope + added columns + pool sql pushdown",
+                    description="user_scope + added columns + pool sql pushdown + candidate merge",
                 )
             )
             session.commit()
@@ -1491,6 +1541,427 @@ def list_history(
         return list(session.execute(stmt).scalars().all())
 
 
+# ------------------------------------------------------------------ 候选版本与合并
+
+
+def upsert_source_candidates(
+    records: List[Dict[str, Any]],
+    database_url: Optional[str] = None,
+) -> Dict[str, int]:
+    """按 `(source_type, url_id, semantic_md5)` 去重写入候选版本。
+
+    已存在的同指纹候选不会重复插入（L0 语义去重），仅在需要时提升 status（如标记为 promoted）。
+    """
+    if not records:
+        return {"inserted": 0, "deduplicated": 0}
+    # 批内先按唯一键去重，防止同一批内两条同指纹互相撞唯一索引
+    deduped_batch: dict[tuple[str, int, str], dict[str, Any]] = {}
+    for payload in records:
+        key = (
+            str(payload["source_type"]),
+            int(payload["url_id"]),
+            str(payload["semantic_md5"]),
+        )
+        prev = deduped_batch.get(key)
+        if prev is None or payload.get("status") == "promoted":
+            deduped_batch[key] = payload
+
+    inserted = 0
+    deduplicated = len(records) - len(deduped_batch)
+    session_factory = get_session_factory(database_url)
+    with session_factory() as session:
+        types = {k[0] for k in deduped_batch}
+        url_ids = {k[1] for k in deduped_batch}
+        md5s = {k[2] for k in deduped_batch}
+        existing: dict[tuple[str, int, str], ReaderSourceCandidate] = {}
+        # 分批查已有指纹，避免 SQLite IN 参数超限
+        md5_list = list(md5s)
+        for start in range(0, len(md5_list), 500):
+            chunk = md5_list[start : start + 500]
+            for row in session.execute(
+                select(ReaderSourceCandidate).where(
+                    ReaderSourceCandidate.source_type.in_(types),
+                    ReaderSourceCandidate.url_id.in_(url_ids),
+                    ReaderSourceCandidate.semantic_md5.in_(chunk),
+                )
+            ).scalars():
+                existing[(row.source_type, int(row.url_id), row.semantic_md5)] = row
+
+        for key, payload in deduped_batch.items():
+            row = existing.get(key)
+            if row is not None:
+                deduplicated += 1
+                if payload.get("status") == "promoted" and row.status != "promoted":
+                    row.status = "promoted"
+                if payload.get("origin_label") and not row.origin_label:
+                    row.origin_label = str(payload["origin_label"])[:255]
+                continue
+            row = ReaderSourceCandidate(
+                source_type=key[0],
+                url_id=key[1],
+                semantic_md5=key[2],
+                name=str(payload.get("name") or "")[:255],
+                origin_label=str(payload.get("origin_label") or "")[:255],
+                source_json=payload["source_json"],
+                is_complete=bool(payload.get("is_complete", False)),
+                needs_js=bool(payload.get("needs_js", False)),
+                has_explore=bool(payload.get("has_explore", False)),
+                quality_score=int(payload.get("quality_score", 0)),
+                status=str(payload.get("status") or "pending"),
+            )
+            session.add(row)
+            existing[key] = row
+            inserted += 1
+        session.commit()
+    return {"inserted": inserted, "deduplicated": deduplicated}
+
+
+def list_source_candidates(
+    source_type: str,
+    url_id: int,
+    include_rejected: bool = True,
+    database_url: Optional[str] = None,
+) -> List[ReaderSourceCandidate]:
+    """列出某一个 `url_id` 下的全部候选版本：生效版优先 → 探测通过优先 → 质量分优先。"""
+    session_factory = get_session_factory(database_url)
+    with session_factory() as session:
+        stmt = select(ReaderSourceCandidate).where(
+            ReaderSourceCandidate.source_type == source_type,
+            ReaderSourceCandidate.url_id == int(url_id),
+        )
+        if not include_rejected:
+            stmt = stmt.where(ReaderSourceCandidate.status != "rejected")
+        promoted_rank = case((ReaderSourceCandidate.status == "promoted", 0), else_=1)
+        probe_rank = case(
+            (ReaderSourceCandidate.probe_ok.is_(True), 0),
+            (ReaderSourceCandidate.probe_ok.is_(None), 1),
+            else_=2,
+        )
+        stmt = stmt.order_by(
+            promoted_rank,
+            probe_rank,
+            ReaderSourceCandidate.probe_elapsed_ms.asc(),
+            ReaderSourceCandidate.quality_score.desc(),
+            ReaderSourceCandidate.id.desc(),
+        )
+        return list(session.execute(stmt).scalars().all())
+
+
+def get_source_candidate(
+    candidate_id: int,
+    database_url: Optional[str] = None,
+) -> Optional[ReaderSourceCandidate]:
+    session_factory = get_session_factory(database_url)
+    with session_factory() as session:
+        return session.get(ReaderSourceCandidate, int(candidate_id))
+
+
+def record_candidate_probe(
+    candidate_id: int,
+    *,
+    ok: bool,
+    stage: str,
+    elapsed_ms: int,
+    summary: str = "",
+    error: str = "",
+    database_url: Optional[str] = None,
+) -> Optional[ReaderSourceCandidate]:
+    session_factory = get_session_factory(database_url)
+    with session_factory() as session:
+        row = session.get(ReaderSourceCandidate, int(candidate_id))
+        if row is None:
+            return None
+        row.probe_ok = bool(ok)
+        row.probe_stage = (stage or "")[:32]
+        row.probe_elapsed_ms = max(0, int(elapsed_ms))
+        row.probe_summary = (summary or "")[:512]
+        row.probe_error = (error or "")[:1024]
+        row.probed_at = utcnow()
+        session.commit()
+        session.refresh(row)
+        return row
+
+
+def set_candidate_status(
+    candidate_id: int,
+    status: str,
+    database_url: Optional[str] = None,
+) -> Optional[ReaderSourceCandidate]:
+    session_factory = get_session_factory(database_url)
+    with session_factory() as session:
+        row = session.get(ReaderSourceCandidate, int(candidate_id))
+        if row is None:
+            return None
+        row.status = status
+        session.commit()
+        session.refresh(row)
+        return row
+
+
+def set_source_manual_lock(
+    source_type: str,
+    url_id: int,
+    locked: bool,
+    database_url: Optional[str] = None,
+) -> Optional[ReaderSourcePref]:
+    session_factory = get_session_factory(database_url)
+    with session_factory() as session:
+        row = session.get(ReaderSourcePref, (source_type, int(url_id)))
+        if row is None:
+            return None
+        row.manual_locked = bool(locked)
+        session.commit()
+        session.refresh(row)
+        return row
+
+
+def promote_source_rules(
+    source_type: str,
+    url_id: int,
+    rules: Dict[str, Any],
+    *,
+    name: str,
+    is_complete: bool,
+    needs_js: bool,
+    has_explore: bool,
+    quality_score: int,
+    semantic_md5: str,
+    origin_label: str = "manual",
+    lock: Optional[bool] = None,
+    enable: bool = True,
+    previous_md5: Optional[str] = None,
+    previous_quality: int = 0,
+    database_url: Optional[str] = None,
+) -> tuple[ReaderSourcePref, ReaderSourceCandidate]:
+    """将指定规则晋升为 `reader_source_prefs` 的当前生效版本，并保留历史候选以便回滚。"""
+    session_factory = get_session_factory(database_url)
+    with session_factory() as session:
+        pref = session.get(ReaderSourcePref, (source_type, int(url_id)))
+        if pref is None:
+            pref = ReaderSourcePref(source_type=source_type, url_id=int(url_id))
+            session.add(pref)
+        elif pref.source_json is not None and previous_md5:
+            # 晋升前把旧生效版本留痕到候选表，保证 100% 可回滚
+            prev_existing = session.scalar(
+                select(ReaderSourceCandidate).where(
+                    ReaderSourceCandidate.source_type == source_type,
+                    ReaderSourceCandidate.url_id == int(url_id),
+                    ReaderSourceCandidate.semantic_md5 == previous_md5,
+                )
+            )
+            if prev_existing is None:
+                session.add(
+                    ReaderSourceCandidate(
+                        source_type=source_type,
+                        url_id=int(url_id),
+                        semantic_md5=previous_md5,
+                        name=(pref.name or "")[:255],
+                        origin_label="snapshot:previous",
+                        source_json=pref.source_json,
+                        is_complete=bool(pref.is_complete),
+                        needs_js=bool(pref.needs_js),
+                        has_explore=bool(pref.has_explore),
+                        quality_score=int(previous_quality),
+                        status="pending",
+                    )
+                )
+
+        # 原先标着 promoted 的退回 pending
+        session.execute(
+            update(ReaderSourceCandidate)
+            .where(
+                ReaderSourceCandidate.source_type == source_type,
+                ReaderSourceCandidate.url_id == int(url_id),
+                ReaderSourceCandidate.status == "promoted",
+            )
+            .values(status="pending")
+        )
+
+        # 查找或插入新晋升的候选行
+        cand = session.scalar(
+            select(ReaderSourceCandidate).where(
+                ReaderSourceCandidate.source_type == source_type,
+                ReaderSourceCandidate.url_id == int(url_id),
+                ReaderSourceCandidate.semantic_md5 == semantic_md5,
+            )
+        )
+        if cand is None:
+            cand = ReaderSourceCandidate(
+                source_type=source_type,
+                url_id=int(url_id),
+                semantic_md5=semantic_md5,
+                name=(name or "")[:255],
+                origin_label=origin_label[:255],
+                source_json=rules,
+                is_complete=bool(is_complete),
+                needs_js=bool(needs_js),
+                has_explore=bool(has_explore),
+                quality_score=int(quality_score),
+                status="promoted",
+            )
+            session.add(cand)
+        else:
+            cand.source_json = rules
+            cand.name = (name or "")[:255]
+            cand.is_complete = bool(is_complete)
+            cand.needs_js = bool(needs_js)
+            cand.has_explore = bool(has_explore)
+            cand.quality_score = int(quality_score)
+            cand.status = "promoted"
+
+        pref.name = (name or "")[:255]
+        pref.source_json = rules
+        pref.is_complete = bool(is_complete)
+        pref.needs_js = bool(needs_js)
+        pref.has_explore = bool(has_explore)
+        if enable and pref.enabled_override is None:
+            pref.enabled = True
+        if lock is not None:
+            pref.manual_locked = bool(lock)
+        pref.fail_count = 0
+        pref.last_error = None
+        session.commit()
+        session.refresh(pref)
+        session.refresh(cand)
+        return pref, cand
+
+
+def summarize_merge_queue(
+    source_type: str,
+    database_url: Optional[str] = None,
+) -> Dict[str, int]:
+    """统计合并中心顶部概览指标。"""
+    session_factory = get_session_factory(database_url)
+    with session_factory() as session:
+        per_site = (
+            select(
+                ReaderSourceCandidate.url_id.label("url_id"),
+                func.count(ReaderSourceCandidate.id).label("total_cnt"),
+                func.sum(case((ReaderSourceCandidate.status == "pending", 1), else_=0)).label(
+                    "pending_cnt"
+                ),
+            )
+            .where(
+                ReaderSourceCandidate.source_type == source_type,
+                ReaderSourceCandidate.status != "rejected",
+            )
+            .group_by(ReaderSourceCandidate.url_id)
+            .subquery()
+        )
+        total_sites = session.scalar(select(func.count()).select_from(per_site)) or 0
+        conflict_sites = (
+            session.scalar(
+                select(func.count())
+                .select_from(per_site)
+                .where(per_site.c.total_cnt >= 2, per_site.c.pending_cnt >= 1)
+            )
+            or 0
+        )
+        pending_candidates = (
+            session.scalar(
+                select(func.count(ReaderSourceCandidate.id)).where(
+                    ReaderSourceCandidate.source_type == source_type,
+                    ReaderSourceCandidate.status == "pending",
+                )
+            )
+            or 0
+        )
+        locked_sites = (
+            session.scalar(
+                select(func.count(ReaderSourcePref.url_id)).where(
+                    ReaderSourcePref.source_type == source_type,
+                    ReaderSourcePref.manual_locked.is_(True),
+                )
+            )
+            or 0
+        )
+        return {
+            "total_sites": int(total_sites),
+            "conflict_sites": int(conflict_sites),
+            "pending_candidates": int(pending_candidates),
+            "locked_sites": int(locked_sites),
+        }
+
+
+def query_merge_queue(
+    source_type: str,
+    *,
+    q: str = "",
+    only_conflicts: bool = True,
+    limit: int = 50,
+    offset: int = 0,
+    database_url: Optional[str] = None,
+) -> tuple[List[Dict[str, Any]], int]:
+    """分页查询合并队列：默认只列出存在 `>= 2` 个非忽略候选且有 `pending` 待处理的冲突站点。"""
+    session_factory = get_session_factory(database_url)
+    with session_factory() as session:
+        per_site = (
+            select(
+                ReaderSourceCandidate.url_id.label("url_id"),
+                func.count(ReaderSourceCandidate.id).label("candidate_count"),
+                func.sum(case((ReaderSourceCandidate.status == "pending", 1), else_=0)).label(
+                    "pending_count"
+                ),
+                func.sum(case((ReaderSourceCandidate.probe_ok.is_(True), 1), else_=0)).label(
+                    "probed_ok_count"
+                ),
+                func.max(ReaderSourceCandidate.updated_at).label("latest_at"),
+            )
+            .where(
+                ReaderSourceCandidate.source_type == source_type,
+                ReaderSourceCandidate.status != "rejected",
+            )
+            .group_by(ReaderSourceCandidate.url_id)
+            .subquery()
+        )
+        stmt = select(
+            per_site.c.url_id,
+            per_site.c.candidate_count,
+            per_site.c.pending_count,
+            per_site.c.probed_ok_count,
+            per_site.c.latest_at,
+            ReaderSourcePref,
+        ).outerjoin(
+            ReaderSourcePref,
+            (ReaderSourcePref.source_type == source_type)
+            & (ReaderSourcePref.url_id == per_site.c.url_id),
+        )
+        if only_conflicts:
+            stmt = stmt.where(per_site.c.candidate_count >= 2, per_site.c.pending_count >= 1)
+        kw = (q or "").strip()
+        if kw:
+            like = f"%{kw}%"
+            stmt = stmt.where(
+                ReaderSourcePref.name.ilike(like) | cast(per_site.c.url_id, String).ilike(like)
+            )
+
+        count_stmt = select(func.count()).select_from(stmt.subquery())
+        total = int(session.scalar(count_stmt) or 0)
+        rows = session.execute(
+            stmt.order_by(
+                per_site.c.pending_count.desc(),
+                per_site.c.candidate_count.desc(),
+                per_site.c.latest_at.desc(),
+            )
+            .limit(int(limit))
+            .offset(int(offset))
+        ).all()
+
+        items: List[Dict[str, Any]] = []
+        for url_id, cand_cnt, pending_cnt, ok_cnt, latest_at, pref in rows:
+            items.append(
+                {
+                    "url_id": int(url_id),
+                    "candidate_count": int(cand_cnt or 0),
+                    "pending_count": int(pending_cnt or 0),
+                    "probed_ok_count": int(ok_cnt or 0),
+                    "latest_at": latest_at,
+                    "pref": pref,
+                }
+            )
+        return items, total
+
+
 __all__ = [
     "LOCAL_USER_ID",
     "ReaderBase",
@@ -1499,6 +1970,7 @@ __all__ = [
     "ReaderRssArticleState",
     "ReaderRssSubscription",
     "ReaderShelfBook",
+    "ReaderSourceCandidate",
     "ReaderSourcePref",
     "claim_local_data",
     "clear_chapter_cache",
@@ -1513,15 +1985,20 @@ __all__ = [
     "get_progress_map",
     "get_session_factory",
     "get_shelf_book",
+    "get_source_candidate",
     "get_subscription",
     "init_reader_db",
     "list_cached_chapter_indexes",
     "list_favorites",
     "list_history",
     "list_shelf",
+    "list_source_candidates",
     "list_source_prefs",
     "list_subscriptions",
     "mark_all_read",
+    "promote_source_rules",
+    "query_merge_queue",
+    "record_candidate_probe",
     "record_source_result",
     "record_source_test",
     "reset_source_tests",
@@ -1531,7 +2008,11 @@ __all__ = [
     "save_cached_chapter",
     "save_progress",
     "set_article_state",
+    "set_candidate_status",
+    "set_source_manual_lock",
+    "summarize_merge_queue",
     "upsert_shelf_book",
+    "upsert_source_candidates",
     "upsert_source_prefs",
     "upsert_subscription",
 ]

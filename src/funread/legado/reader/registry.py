@@ -20,11 +20,18 @@ from ..engine.js import default_js_runtime
 from ..manage.download.core.store import LocalSourceStore
 from ..manage.source.storage import add_source_detail_url, load_source_detail_url_map
 from ..manage.utils import url_to_hostname
+from .merge import (
+    compute_candidate_quality,
+    compute_semantic_md5,
+    strip_storage_bloat,
+)
 from .storage import (
     ReaderSourcePref,
+    get_session_factory,
     get_source_json,
     iter_source_json,
     list_source_prefs,
+    upsert_source_candidates,
     upsert_source_prefs,
 )
 
@@ -186,12 +193,37 @@ class SourceRegistry:
             "has_explore": has_explore,
         }
 
-    def ingest(self, payloads: List[Any]) -> int:
-        """Persist rules from downloaded Legado lists using existing source IDs."""
-        with _INGEST_LOCK:
-            return self._ingest_locked(payloads)
+    def ingest(
+        self,
+        payloads: List[Any],
+        *,
+        origin_label: str = "collect",
+        protect_active: bool = True,
+    ) -> int:
+        """Persist rules from downloaded Legado lists using existing source IDs.
 
-    def _ingest_locked(self, payloads: List[Any]) -> int:
+        采集后的候选处理遵循两条铁律：
+        1. L0 语义去重后，同一站点的所有实质不同版本都会保留在 `reader_source_candidates`，
+           不再只留 1 条、丢掉其余版本；
+        2. 若当前生效规则已人工锁定（`manual_locked`）或近期实测可用（`last_test_ok=True`
+           或有 `last_ok_at` 且 `fail_count==0`），新版本只进候选池等待合并，绝不盲目覆盖。
+        """
+        with _INGEST_LOCK:
+            return self._ingest_locked(
+                payloads,
+                origin_label=origin_label,
+                protect_active=protect_active,
+            )
+
+    def _ingest_locked(
+        self,
+        payloads: List[Any],
+        *,
+        origin_label: str = "collect",
+        protect_active: bool = True,
+    ) -> int:
+        from sqlalchemy import select
+
         url_key = "bookSourceUrl" if self.source_type == "book" else "sourceUrl"
         url_map = load_source_detail_url_map(self.source_type, self.database_url)
         if self.source_type == "rss":
@@ -199,9 +231,17 @@ class SourceRegistry:
                 raw_url = saved.get("sourceUrl")
                 if isinstance(raw_url, str):
                     url_map.setdefault(_rss_identity(raw_url), url_id)
-        rows: Dict[int, Dict[str, Any]] = {}
-        unique: Dict[str, Tuple[Tuple[bool, bool, bool, bool, int], Dict[str, Any]]] = {}
+
+        # identity -> {semantic_md5: (quality_tuple, quality_score, cleaned_source, spec)}
+        grouped: Dict[
+            str,
+            Dict[
+                str,
+                Tuple[Tuple[bool, bool, bool, bool, int], int, Dict[str, Any], SourceSpec],
+            ],
+        ] = {}
         stats = dict.fromkeys(("complete", "needs_js", "web_view", "has_explore", "enabled"), 0)
+
         for payload in payloads:
             if isinstance(payload, list):
                 items = payload
@@ -228,7 +268,9 @@ class SourceRegistry:
                     spec = load_source(source, source_type=self.source_type)
                 except Exception:
                     continue
-                quality = (
+                cleaned = strip_storage_bloat(spec.raw)
+                md5 = compute_semantic_md5(cleaned, source_type=self.source_type)
+                quality_tuple = (
                     spec.is_complete,
                     not spec.is_web_view,
                     not spec.needs_js(),
@@ -238,25 +280,126 @@ class SourceRegistry:
                     ),
                     len(spec.raw),
                 )
-                if identity not in unique or quality > unique[identity][0]:
-                    unique[identity] = (quality, source)
-        for identity, (_, source) in unique.items():
+                quality_score = compute_candidate_quality(spec)
+                bucket = grouped.setdefault(identity, {})
+                if md5 not in bucket or quality_tuple > bucket[md5][0]:
+                    bucket[md5] = (quality_tuple, quality_score, cleaned, spec)
+
+        if not grouped:
+            return 0
+
+        identity_to_id: Dict[str, int] = {}
+        for identity in grouped:
             url_id = url_map.get(identity)
             if url_id is None:
                 url_id = add_source_detail_url(
                     identity, self.source_type, database_url=self.database_url
                 ).id
                 url_map[identity] = url_id
-            row = self._verdict(url_id, source, stats)
-            if row is not None:
-                rows[url_id] = row
+            identity_to_id[identity] = int(url_id)
+
+        # 读取已有生效规则，判断是否需要保护
+        existing_prefs: Dict[int, ReaderSourcePref] = {}
+        all_ids = list(identity_to_id.values())
+        session_factory = get_session_factory(self.database_url)
+        with session_factory() as session:
+            for start in range(0, len(all_ids), 500):
+                chunk = all_ids[start : start + 500]
+                for pref in session.execute(
+                    select(ReaderSourcePref).where(
+                        ReaderSourcePref.source_type == self.source_type,
+                        ReaderSourcePref.url_id.in_(chunk),
+                    )
+                ).scalars():
+                    existing_prefs[int(pref.url_id)] = pref
+
+        rows: Dict[int, Dict[str, Any]] = {}
+        candidate_records: List[Dict[str, Any]] = []
+
+        for identity, variants in grouped.items():
+            url_id = identity_to_id[identity]
+            sorted_variants = sorted(variants.items(), key=lambda kv: kv[1][0], reverse=True)
+            best_md5, (_, _, best_source, _) = sorted_variants[0]
+            existing = existing_prefs.get(url_id)
+
+            is_protected = bool(
+                protect_active
+                and existing is not None
+                and existing.source_json is not None
+                and (
+                    existing.manual_locked
+                    or existing.last_test_ok is True
+                    or (existing.last_ok_at is not None and int(existing.fail_count or 0) == 0)
+                )
+            )
+
+            if existing is not None and existing.source_json is not None:
+                prev_cleaned = strip_storage_bloat(existing.source_json)
+                prev_md5 = compute_semantic_md5(prev_cleaned, source_type=self.source_type)
+                try:
+                    prev_spec = load_source(prev_cleaned, source_type=self.source_type)
+                    prev_quality = compute_candidate_quality(prev_spec)
+                except Exception:
+                    prev_quality = 0
+                candidate_records.append(
+                    {
+                        "source_type": self.source_type,
+                        "url_id": url_id,
+                        "semantic_md5": prev_md5,
+                        "name": (existing.name or "")[:255],
+                        "origin_label": "active:protected" if is_protected else "snapshot:previous",
+                        "source_json": prev_cleaned,
+                        "is_complete": bool(existing.is_complete),
+                        "needs_js": bool(existing.needs_js),
+                        "has_explore": bool(existing.has_explore),
+                        "quality_score": prev_quality,
+                        "status": "promoted" if is_protected else "pending",
+                    }
+                )
+
+            if not is_protected:
+                row = self._verdict(url_id, best_source, stats)
+                if row is not None:
+                    rows[url_id] = row
+
+            for md5, (_, quality_score, cleaned, spec) in sorted_variants:
+                has_explore = bool(
+                    any(kind.url for kind in spec.explore_kinds())
+                    and (
+                        spec.has_rule("ruleExplore", "bookList")
+                        or spec.has_rule("ruleSearch", "bookList")
+                    )
+                )
+                candidate_records.append(
+                    {
+                        "source_type": self.source_type,
+                        "url_id": url_id,
+                        "semantic_md5": md5,
+                        "name": (spec.name or "")[:255],
+                        "origin_label": origin_label,
+                        "source_json": cleaned,
+                        "is_complete": bool(spec.is_complete),
+                        "needs_js": bool(spec.needs_js()),
+                        "has_explore": has_explore,
+                        "quality_score": quality_score,
+                        "status": "promoted"
+                        if (not is_protected and md5 == best_md5)
+                        else "pending",
+                    }
+                )
+
         values = list(rows.values())
         for start in range(0, len(values), SCAN_BATCH_SIZE):
             upsert_source_prefs(
                 values[start : start + SCAN_BATCH_SIZE], database_url=self.database_url
             )
+        for start in range(0, len(candidate_records), SCAN_BATCH_SIZE):
+            upsert_source_candidates(
+                candidate_records[start : start + SCAN_BATCH_SIZE],
+                database_url=self.database_url,
+            )
         self.invalidate()
-        return len(values)
+        return len(grouped)
 
     def scan(self, limit: Optional[int] = None) -> Dict[str, int]:
         """只重算数据库里已有的规则，不读取本机归档。
