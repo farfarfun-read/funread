@@ -223,9 +223,13 @@ def test_resolve_publish_config_reuses_fundrive_funsecret_token(monkeypatch):
         is_github_publish_configured,
         resolve_publish_config,
     )
+    from funread.legado.manage.publish import (
+        snapshot as snapshot_module,
+    )
 
     monkeypatch.delenv("GITHUB_ACCESS_TOKEN", raising=False)
     monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    monkeypatch.setattr(snapshot_module, "_has_fundrive", lambda: True)
     monkeypatch.setattr(
         config,
         "read_secret_value",
