@@ -76,8 +76,9 @@ class GitHubPublisher:
         """拉取远端现有的 manifest.json 以支持 SHA256 增量发布（首次发布时返回 None）。"""
         url = f"{self.config.raw_base_url}manifest.json"
         headers: dict[str, str] = {"Accept": "application/json"}
-        if self.config.github_token:
-            headers["Authorization"] = f"token {self.config.github_token}"
+        token = getattr(self.drive, "access_token", None) or self.config.github_token
+        if token:
+            headers["Authorization"] = f"token {token}"
         try:
             resp = requests.get(url, headers=headers, timeout=12)
             if resp.status_code == 404:

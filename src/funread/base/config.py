@@ -309,14 +309,14 @@ def config_value(*candidates: Candidate) -> Any:
 # ---------------------------------------------------------------------------
 
 
-def read_secret_value(*, cate2: str, cate3: str, cate4: str) -> Any:
-    """读 funsecret ``funread/<cate2>/<cate3>/<cate4>``；没配返回 ``None``。"""
+def read_secret_value(*, cate2: str, cate3: str, cate4: str = "", cate1: str = "funread") -> Any:
+    """读 funsecret ``<cate1>/<cate2>/<cate3>[/<cate4>]``；没配返回 ``None``。"""
     try:
         from funsecret import read_secret
 
-        return read_secret(cate1="funread", cate2=cate2, cate3=cate3, cate4=cate4)
+        return read_secret(cate1=cate1, cate2=cate2, cate3=cate3, cate4=cate4)
     except _SECRET_ABSENT as exc:
-        logger.debug(f"funread/{cate2}/{cate3}/{cate4} not configured in funsecret: {exc}")
+        logger.debug(f"{cate1}/{cate2}/{cate3}/{cate4} not configured in funsecret: {exc}")
         return None
 
 

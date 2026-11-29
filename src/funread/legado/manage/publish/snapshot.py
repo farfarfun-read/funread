@@ -130,6 +130,11 @@ def resolve_publish_config(
             candidates=(("publish", "github_token"), ("publish", "token")),
             secret=("publish", "github", "token"),
         )
+        or config.read_secret_value(
+            cate1="fundrive",
+            cate2="github",
+            cate3="access_token",
+        )
         or os.getenv("GITHUB_ACCESS_TOKEN")
         or os.getenv("GITHUB_TOKEN")
         or ""

@@ -215,3 +215,26 @@ def test_github_publisher_incremental_diff_stale_and_legacy_cleanup(tmp_path: Pa
     assert "dist/book/all/part-099.json" in fake_drive.deleted
     assert "funread/legado/funread.json" in fake_drive.deleted
     assert len(progress_events) >= 2
+
+
+def test_resolve_publish_config_reuses_fundrive_funsecret_token(monkeypatch):
+    from funread.base import config
+    from funread.legado.manage.publish import (
+        is_github_publish_configured,
+        resolve_publish_config,
+    )
+
+    monkeypatch.delenv("GITHUB_ACCESS_TOKEN", raising=False)
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    monkeypatch.setattr(
+        config,
+        "read_secret_value",
+        lambda *, cate2, cate3, cate4="", cate1="funread": (
+            "ghp_from_fundrive_secret"
+            if (cate1, cate2, cate3) == ("fundrive", "github", "access_token")
+            else None
+        ),
+    )
+    cfg = resolve_publish_config()
+    assert cfg.github_token == "ghp_from_fundrive_secret"
+    assert is_github_publish_configured(cfg) is True
