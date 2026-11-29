@@ -3,8 +3,10 @@
 import hashlib
 import json
 import threading
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator, Literal
 
 import requests
 from farlog import getLogger
@@ -67,6 +69,7 @@ class SourceListRecord(Base):
     last_success_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     increment_start: Mapped[int | None] = mapped_column(Integer, nullable=True)
     increment_stop: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    increment_cursor: Mapped[int | None] = mapped_column(Integer, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, default=utcnow, onupdate=utcnow, nullable=False
@@ -223,6 +226,7 @@ def _migrate_source_list_records_table(engine: Any) -> None:
         "last_success_at": "TIMESTAMP NULL",
         "increment_start": "INTEGER NULL",
         "increment_stop": "INTEGER NULL",
+        "increment_cursor": "INTEGER NULL",
     }
     with engine.begin() as conn:
         for name, definition in additions.items():
@@ -370,6 +374,240 @@ def fetch_source_list_data(record: SourceListRecord, timeout: int = 30) -> list[
 
 def count_source_payloads(payloads: list[Any]) -> int:
     return sum(max(0, count_source_items(payload)) for payload in payloads)
+
+
+IncrementalCollectMode = Literal["incremental_and_history", "incremental_only", "history_only"]
+
+
+@dataclass(frozen=True)
+class IncrementalCollectResult:
+    """Summary returned by :func:`collect_incremental_source_list`."""
+
+    new_probed: int
+    new_hits: int
+    new_items: int
+    history_probed: int
+    history_hits: int
+    history_items: int
+    original_stop: int
+    new_stop: int
+    new_cursor: int | None
+    history_done: bool
+
+    @property
+    def total_hits(self) -> int:
+        return self.new_hits + self.history_hits
+
+    @property
+    def total_items(self) -> int:
+        return self.new_items + self.history_items
+
+
+def is_incremental_source(record: SourceListRecord) -> bool:
+    """Return True when the record represents a `{id}` incrementing URL template."""
+    return (
+        "{id}" in (record.url or "")
+        and record.increment_start is not None
+        and record.increment_stop is not None
+    )
+
+
+def _is_valid_source_payload(payload: Any) -> bool:
+    if isinstance(payload, list):
+        return len(payload) > 0
+    if isinstance(payload, dict):
+        if isinstance(payload.get("list"), list):
+            return len(payload["list"]) > 0
+        if isinstance(payload.get("data"), list):
+            return len(payload["data"]) > 0
+        return bool(payload)
+    return False
+
+
+def collect_incremental_source_list(
+    record: SourceListRecord,
+    *,
+    mode: IncrementalCollectMode = "incremental_and_history",
+    history_limit: int = 200,
+    max_new_ids: int = 500,
+    max_consecutive_misses: int = 30,
+    max_workers: int = 4,
+    timeout: int = 15,
+    download_fn: Callable[[str, int], Any] | None = None,
+    on_batch: Callable[[list[Any], int, int | None], None] | None = None,
+    on_progress: Callable[[int, int, str], None] | None = None,
+) -> IncrementalCollectResult:
+    """Two-phase collector for `{id}` incrementing source-list templates.
+
+    Phase 1 (incremental frontier, runs first when enabled):
+        Probes upward from ``record.increment_stop`` (``stop, stop+1, ...``) and
+        stops early after ``max_consecutive_misses`` consecutive empty/failed IDs
+        or ``max_new_ids`` total probes. Advances ``new_stop = max_valid_id + 1``
+        whenever higher valid IDs are discovered.
+
+    Phase 2 (reverse history backfill, runs after Phase 1 when enabled):
+        Sweeps downward from ``record.increment_cursor`` (or ``original_stop`` on
+        the first run) toward ``record.increment_start``, processing at most
+        ``history_limit`` IDs per run (``<= 0`` means full remaining range).
+        Reports updated ``(batch, new_stop, new_cursor)`` to ``on_batch`` after
+        each chunk so interrupted backfills resume cleanly.
+    """
+    start = record.increment_start
+    stop = record.increment_stop
+    if start is None or stop is None or start >= stop or "{id}" not in record.url:
+        raise ValueError("incrementing sources require {id} and a valid start/stop range")
+
+    fetcher = download_fn or download_source_list_url
+    workers = max(1, min(16, int(max_workers)))
+    max_misses = max(1, int(max_consecutive_misses))
+    new_budget = max(0, int(max_new_ids))
+    hist_limit = int(history_limit)
+
+    original_stop = int(stop)
+    start_id = int(start)
+    new_stop = original_stop
+    current_cursor: int | None = (
+        int(record.increment_cursor) if record.increment_cursor is not None else None
+    )
+
+    def _fetch_one(sid: int) -> tuple[int, Any | None]:
+        url = record.url.replace("{id}", str(sid))
+        try:
+            payload = fetcher(url, timeout)
+        except Exception:
+            return sid, None
+        return sid, payload if _is_valid_source_payload(payload) else None
+
+    def _fetch_chunk(
+        ids: list[int], executor: ThreadPoolExecutor | None
+    ) -> list[tuple[int, Any | None]]:
+        if not ids:
+            return []
+        if executor is None or len(ids) == 1:
+            return [_fetch_one(sid) for sid in ids]
+        return list(executor.map(_fetch_one, ids))
+
+    run_incremental = mode in ("incremental_and_history", "incremental_only") and new_budget > 0
+    run_history = mode in ("incremental_and_history", "history_only")
+
+    history_start_cursor = current_cursor if current_cursor is not None else original_stop
+    remaining_history = max(0, history_start_cursor - start_id) if run_history else 0
+    planned_history = remaining_history if hist_limit <= 0 else min(remaining_history, hist_limit)
+
+    new_probed = 0
+    new_hits = 0
+    new_items = 0
+    history_probed = 0
+    history_hits = 0
+    history_items = 0
+
+    executor: ThreadPoolExecutor | None = (
+        ThreadPoolExecutor(max_workers=workers) if workers > 1 else None
+    )
+    try:
+        # ---- Phase 1: Incremental frontier (probe upward from original_stop) ----
+        if run_incremental:
+            probe_id = original_stop
+            consecutive_misses = 0
+            inc_chunk_size = 1 if workers == 1 else workers * 2
+            est_phase1_total = max(1, min(new_budget, max_misses * 2) + planned_history)
+
+            while new_probed < new_budget and consecutive_misses < max_misses:
+                step = min(
+                    inc_chunk_size,
+                    new_budget - new_probed,
+                    max_misses - consecutive_misses,
+                )
+                chunk_ids = list(range(probe_id, probe_id + step))
+                probe_id += step
+
+                batch_payloads: list[Any] = []
+                prev_stop = new_stop
+                for sid, payload in _fetch_chunk(chunk_ids, executor):
+                    new_probed += 1
+                    if payload is not None:
+                        consecutive_misses = 0
+                        new_hits += 1
+                        new_items += max(0, count_source_items(payload))
+                        batch_payloads.append(payload)
+                        if sid + 1 > new_stop:
+                            new_stop = sid + 1
+                    else:
+                        consecutive_misses += 1
+                        if consecutive_misses >= max_misses:
+                            break
+
+                if on_batch is not None and (batch_payloads or new_stop != prev_stop):
+                    on_batch(batch_payloads, new_stop, current_cursor)
+
+                if on_progress is not None:
+                    est_total = max(est_phase1_total, new_probed + planned_history)
+                    detail = (
+                        f"阶段 1 增量追新：已探测 {new_probed}，命中 {new_hits}（{new_items} 条，"
+                        f"上界 {new_stop}，连续空洞 {consecutive_misses}/{max_misses}）"
+                    )
+                    on_progress(new_probed, est_total, detail)
+
+        # ---- Phase 2: Reverse history backfill (sweep downward toward start_id) ----
+        if run_history:
+            if history_start_cursor <= start_id:
+                current_cursor = start_id
+                history_done = True
+            else:
+                target_low = (
+                    start_id
+                    if hist_limit <= 0
+                    else max(start_id, history_start_cursor - hist_limit)
+                )
+                history_ids = list(range(history_start_cursor - 1, target_low - 1, -1))
+                hist_chunk_size = max(workers * 4, 16)
+                total_steps = max(1, new_probed + len(history_ids))
+
+                for offset in range(0, len(history_ids), hist_chunk_size):
+                    chunk_ids = history_ids[offset : offset + hist_chunk_size]
+                    batch_payloads = []
+                    for _sid, payload in _fetch_chunk(chunk_ids, executor):
+                        history_probed += 1
+                        if payload is not None:
+                            history_hits += 1
+                            history_items += max(0, count_source_items(payload))
+                            batch_payloads.append(payload)
+
+                    current_cursor = chunk_ids[-1]
+                    if on_batch is not None:
+                        on_batch(batch_payloads, new_stop, current_cursor)
+
+                    if on_progress is not None:
+                        prefix = (
+                            f"阶段 1 增量命中 {new_hits}（上界 {new_stop}） · "
+                            if run_incremental
+                            else ""
+                        )
+                        detail = (
+                            f"{prefix}阶段 2 历史回刷：{history_probed}/{len(history_ids)}，"
+                            f"命中 {history_hits}（{history_items} 条，游标 {current_cursor} → {start_id}）"
+                        )
+                        on_progress(new_probed + history_probed, total_steps, detail)
+
+                history_done = current_cursor <= start_id
+        else:
+            history_done = current_cursor is not None and current_cursor <= start_id
+    finally:
+        if executor is not None:
+            executor.shutdown(wait=True)
+
+    return IncrementalCollectResult(
+        new_probed=new_probed,
+        new_hits=new_hits,
+        new_items=new_items,
+        history_probed=history_probed,
+        history_hits=history_hits,
+        history_items=history_items,
+        original_stop=original_stop,
+        new_stop=new_stop,
+        new_cursor=current_cursor,
+        history_done=history_done,
+    )
 
 
 def _build_source_list_query(
