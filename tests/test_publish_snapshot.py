@@ -242,3 +242,100 @@ def test_resolve_publish_config_reuses_fundrive_funsecret_token(monkeypatch):
     cfg = resolve_publish_config()
     assert cfg.github_token == "ghp_from_fundrive_secret"
     assert is_github_publish_configured(cfg) is True
+
+
+def test_github_publisher_atomic_single_commit_via_git_data_api(tmp_path: Path, monkeypatch):
+    """验证真实 GithubDrive 路径通过 Git Data API 把所有上传与删除合并为 1 次 Commit。"""
+    db_url = _seed_pool(tmp_path)
+    cfg = PublishConfig(repo="farfarfun-read/funread-cache", branch="master", dist_dir="dist")
+    bundle = build_publish_snapshot(
+        database_url=db_url,
+        publish_config=cfg,
+        now=datetime(2026, 11, 29, 10, 0, tzinfo=timezone.utc),
+    )
+
+    remote_files = dict(bundle.manifest["files"])
+    remote_files["book/all/part-099.json"] = {"sha256": "deadbeef", "size": 10}
+    remote_files["book/all/part-001.json"] = {"sha256": "old-sha", "size": 10}
+
+    class _FakeResp:
+        def __init__(self, payload: dict, status_code: int = 200):
+            self._payload = payload
+            self.status_code = status_code
+            self.text = json.dumps(payload)
+
+        def json(self):
+            return self._payload
+
+    class _FakeSession:
+        def __init__(self):
+            self.calls: list[tuple[str, str, dict | None]] = []
+            self._blob_seq = 0
+
+        def request(self, method, url, headers=None, json=None, timeout=30):
+            self.calls.append((method, url, json))
+            if url.endswith("/git/ref/heads/master"):
+                return _FakeResp({"object": {"sha": "head-commit-sha"}})
+            if url.endswith("/git/commits/head-commit-sha"):
+                return _FakeResp({"tree": {"sha": "base-tree-sha"}})
+            if url.endswith("/git/trees/base-tree-sha?recursive=1"):
+                return _FakeResp(
+                    {
+                        "tree": [
+                            {"path": "dist/book/all/part-099.json", "type": "blob"},
+                            {"path": "funread/legado/old.json", "type": "blob"},
+                            {"path": "README.md", "type": "blob"},
+                        ]
+                    }
+                )
+            if url.endswith("/git/blobs"):
+                self._blob_seq += 1
+                return _FakeResp({"sha": f"blob-{self._blob_seq}"})
+            if url.endswith("/git/trees"):
+                return _FakeResp({"sha": "new-tree-sha"})
+            if url.endswith("/git/commits"):
+                return _FakeResp({"sha": "new-commit-sha"})
+            if url.endswith("/git/refs/heads/master") and method == "PATCH":
+                return _FakeResp({"object": {"sha": "new-commit-sha"}})
+            raise AssertionError(f"Unexpected call: {method} {url}")
+
+    class _FakeGithubDrive:
+        base_url = "https://api.github.com"
+        repo_str = "farfarfun-read/funread-cache"
+        branch = "master"
+        headers = {"Authorization": "token fake"}
+        access_token = "fake"
+
+        def __init__(self):
+            self.session = _FakeSession()
+
+    fake_drive = _FakeGithubDrive()
+    pub = GitHubPublisher(publish_config=cfg, drive=fake_drive)
+    monkeypatch.setattr(pub, "fetch_remote_manifest", lambda: {"files": remote_files})
+
+    report = pub.publish(bundle, force=False, cleanup_legacy=True)
+
+    assert report.uploaded == 2  # book/all/part-001.json + manifest.json
+    assert report.deleted == 1  # dist/book/all/part-099.json
+    assert report.legacy_deleted == 1  # funread/legado/old.json
+    assert report.commit_sha == "new-commit-sha"
+
+    # 确认只产生了 1 次 POST /git/commits 和 1 次 PATCH /git/refs/heads/master
+    commit_calls = [
+        c for c in fake_drive.session.calls if c[0] == "POST" and c[1].endswith("/git/commits")
+    ]
+    ref_calls = [
+        c
+        for c in fake_drive.session.calls
+        if c[0] == "PATCH" and c[1].endswith("/git/refs/heads/master")
+    ]
+    tree_calls = [
+        c for c in fake_drive.session.calls if c[0] == "POST" and c[1].endswith("/git/trees")
+    ]
+    assert len(commit_calls) == 1
+    assert len(ref_calls) == 1
+    tree_entries = tree_calls[0][2]["tree"]
+    deleted_paths = {e["path"] for e in tree_entries if e["sha"] is None}
+    uploaded_paths = {e["path"] for e in tree_entries if e["sha"] is not None}
+    assert uploaded_paths == {"dist/book/all/part-001.json", "dist/manifest.json"}
+    assert deleted_paths == {"dist/book/all/part-099.json", "funread/legado/old.json"}
