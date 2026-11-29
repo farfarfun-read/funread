@@ -2,18 +2,26 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
+from funread.base import config
+from funread.legado.engine.fetch import StaticFetcher
 from funread.legado.reader import (
     CandidateProbeResult,
     SourceRegistry,
+    ai_merge_candidates,
     compute_candidate_diff,
     compute_semantic_md5,
+    is_ai_merge_configured,
     list_source_candidates,
+    probe_source_rules,
     promote_source_rules,
     query_merge_queue,
     race_candidate_rules,
     record_source_test,
+    resolve_llm_merge_config,
     safe_merge_rules,
     set_source_manual_lock,
     storage,
@@ -241,3 +249,179 @@ def test_diff_and_promote_preserves_rollback_snapshot(registry, db_url):
     cands = list_source_candidates("book", url_id, database_url=db_url)
     assert len(cands) == 2
     assert {c.semantic_md5 for c in cands} == {old_md5, new_md5}
+
+
+def test_probe_source_rules_book_and_rss_end_to_end():
+    book_rule = {
+        "bookSourceName": "离线实测书源",
+        "bookSourceUrl": "https://probe.example.com",
+        "searchUrl": "/search?q={{key}}",
+        "ruleSearch": {
+            "bookList": "class.item",
+            "name": "tag.h3@text",
+            "bookUrl": "tag.a@href",
+        },
+        "ruleBookInfo": {
+            "name": "tag.h1@text",
+            "tocUrl": "id.toc-link@href",
+        },
+        "ruleToc": {
+            "chapterList": "class.chap",
+            "chapterName": "text",
+            "chapterUrl": "href",
+        },
+        "ruleContent": {"content": "id.content@text"},
+    }
+    fetcher = StaticFetcher(
+        {
+            "https://probe.example.com/search?q=test": (
+                '<div class="item"><h3>斗破苍穹</h3><a href="/book/1">详情</a></div>'
+            ),
+            "https://probe.example.com/book/1": (
+                '<h1>斗破苍穹</h1><a id="toc-link" href="/book/1/toc">目录</a>'
+            ),
+            "https://probe.example.com/book/1/toc": (
+                '<ul><li><a class="chap" href="/book/1/ch1">第一章 陨落的天才</a></li></ul>'
+            ),
+            "https://probe.example.com/book/1/ch1": (
+                '<div id="content">三十年河东，三十年河西，莫欺少年穷！</div>'
+            ),
+        }
+    )
+
+    res = probe_source_rules(book_rule, source_type="book", keyword="test", fetcher=fetcher)
+    assert res.ok is True
+    assert res.stage == "content"
+    assert res.stages_passed == 4
+    assert [s.stage for s in res.steps] == ["search", "book_info", "toc", "content"]
+    assert "莫欺少年穷" in res.summary
+
+    # 目录为空时停在 toc 阶段，stages_passed == 2
+    broken_fetcher = StaticFetcher(
+        {
+            "https://probe.example.com/search?q=test": (
+                '<div class="item"><h3>斗破苍穹</h3><a href="/book/1">详情</a></div>'
+            ),
+            "https://probe.example.com/book/1": (
+                '<h1>斗破苍穹</h1><a id="toc-link" href="/book/1/toc">目录</a>'
+            ),
+            "https://probe.example.com/book/1/toc": "<ul></ul>",
+        }
+    )
+    res_fail = probe_source_rules(
+        book_rule, source_type="book", keyword="test", fetcher=broken_fetcher
+    )
+    assert res_fail.ok is False
+    assert res_fail.stage == "toc"
+    assert res_fail.stages_passed == 2
+    assert "空" in res_fail.error
+
+    # RSS 源探测
+    rss_rule = {
+        "sourceName": "离线 RSS",
+        "sourceUrl": "https://rss.example.com/feed",
+        "ruleArticles": "class.post",
+        "ruleTitle": "tag.a@text",
+        "ruleLink": "tag.a@href",
+    }
+    rss_fetcher = StaticFetcher(
+        {
+            "https://rss.example.com/feed": (
+                '<div class="post"><a href="/p/1">第一篇资讯</a></div>'
+                '<div class="post"><a href="/p/2">第二篇资讯</a></div>'
+            )
+        }
+    )
+    res_rss = probe_source_rules(rss_rule, source_type="rss", fetcher=rss_fetcher)
+    assert res_rss.ok is True
+    assert res_rss.stage == "rss"
+    assert res_rss.stages_passed == 1
+    assert "2 篇" in res_rss.summary
+
+
+def test_ai_merge_candidates_verified_pass_fail_and_domain_guard():
+    cand_a = {
+        "id": 1,
+        "rules": {**BASE_BOOK, "searchUrl": "/good-search?q={{key}}"},
+        "probe_ok": False,
+        "probe_stage": "content",
+        "probe_error": "正文为空",
+    }
+    cand_b = {
+        "id": 2,
+        "rules": {**BASE_BOOK, "ruleContent": {"content": "div.real-body@text"}},
+        "probe_ok": False,
+        "probe_stage": "search",
+        "probe_error": "搜索为空",
+    }
+    combined = {
+        **BASE_BOOK,
+        "searchUrl": "/good-search?q={{key}}",
+        "ruleContent": {"content": "div.real-body@text"},
+    }
+
+    # 1. 验证门禁通过 -> ok=True, verified=True
+    passed = ai_merge_candidates(
+        [cand_a, cand_b],
+        source_type="book",
+        expected_hostname="merge.example.com",
+        verify=True,
+        llm_call=lambda _p: json.dumps(
+            {"reason": "组合 A 的搜索与 B 的正文规则", "rules": combined}, ensure_ascii=False
+        ),
+        probe_fn=lambda raw, st, kw: CandidateProbeResult(
+            ok=True, stage="content", elapsed_ms=88, summary="正文 500 字", stages_passed=4
+        ),
+    )
+    assert passed.ok is True
+    assert passed.verified is True
+    assert passed.merged_rules["searchUrl"] == "/good-search?q={{key}}"
+    assert passed.merged_rules["ruleContent"]["content"] == "div.real-body@text"
+    assert passed.probe_stage == "content"
+    assert "组合 A" in passed.reason
+
+    # 2. 验证门禁失败 -> ok=False, verified=False（绝不放行）
+    blocked = ai_merge_candidates(
+        [cand_a, cand_b],
+        source_type="book",
+        expected_hostname="merge.example.com",
+        verify=True,
+        llm_call=lambda _p: (
+            f"```json\n{json.dumps({'reason': '尝试修复', 'rules': combined})}\n```"
+        ),
+        probe_fn=lambda raw, st, kw: CandidateProbeResult(
+            ok=False, stage="toc", elapsed_ms=120, error="目录为空", stages_passed=2
+        ),
+    )
+    assert blocked.ok is False
+    assert blocked.verified is False
+    assert blocked.probe_stage == "toc"
+    assert blocked.probe_error == "目录为空"
+
+    # 3. 域名篡改安全拦截
+    hijacked = {**combined, "bookSourceUrl": "https://evil.example.org"}
+    with pytest.raises(ValueError, match="安全拦截：模型篡改了站点域名"):
+        ai_merge_candidates(
+            [cand_a, cand_b],
+            source_type="book",
+            expected_hostname="merge.example.com",
+            verify=False,
+            llm_call=lambda _p: json.dumps({"reason": "hack", "rules": hijacked}),
+        )
+
+
+def test_resolve_llm_merge_config_and_flag(monkeypatch):
+    monkeypatch.delenv("FUNREAD_LLM_API_KEY", raising=False)
+    monkeypatch.delenv("FUNREAD_LLM_BASE_URL", raising=False)
+    monkeypatch.delenv("FUNREAD_LLM_MODEL", raising=False)
+    try:
+        config.set_overrides(
+            llm_api_key="sk-test",
+            llm_base_url="https://api.openai.com/v1/",
+            llm_model="gpt-4o-mini",
+        )
+        key, base, model = resolve_llm_merge_config()
+        assert (key, base, model) == ("sk-test", "https://api.openai.com/v1", "gpt-4o-mini")
+        assert is_ai_merge_configured() is True
+    finally:
+        config.clear_overrides()

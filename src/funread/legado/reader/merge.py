@@ -1,9 +1,11 @@
-"""B 端采集后的候选去重（L0）、实测赛马（L1）与安全字段补全合并（L2）。
+"""B 端采集后的候选去重（L0）、实测赛马（L1）、安全字段补全（L2）与诊断式 AI 合并（L3）。
 
 设计原则：
 1. 确定性优先，零 LLM 幻觉：先靠语义指纹消灭假重复，再靠真实引擎探测赛马择优，
-   最后只在 Base 缺失的非破坏性扩展字段上做安全补全。
-2. 绝不直接污染生效源池：探测与合并都在内存中基于独立 `SourceSpec` 完成，通过验收后
+   接着只在 Base 缺失的非破坏性扩展字段上做安全补全。
+2. L3 AI 诊断合并仅在全员残缺时按需触发：把核心 Diff 与各候选的 L1 实测诊断日志
+   喂给模型，并对产出的合并规则施加**强制实测验收门禁**，不通过绝不晋升。
+3. 绝不直接污染生效源池：探测与合并都在内存中基于独立 `SourceSpec` 完成，通过验收后
    才由上层显式晋升到 `reader_source_prefs`。
 """
 
@@ -12,13 +14,22 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import os
+import re
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 from urllib.parse import urlsplit, urlunsplit
 
+import requests
+
+from funread.base import config
+
 from ..engine import BookSourceEngine, RssSourceEngine, SourceSpec, load_source
+from ..manage.utils import url_to_hostname
+from ..net import RequestsFetcher
 
 #: 非执行元数据字段：仅注释、排序、时间戳等不同不算实质规则差异。
 NON_SEMANTIC_FIELDS: frozenset[str] = frozenset(
@@ -226,7 +237,6 @@ def safe_merge_rules(
     filled: list[str] = []
 
     if source_type == "book":
-        # 1. 补齐发现页规则对（exploreUrl + ruleExplore 必须成对补齐）
         base_explore_url = str(merged.get("exploreUrl") or "").strip()
         base_rule_explore = merged.get("ruleExplore")
         base_has_explore = bool(
@@ -248,7 +258,6 @@ def safe_merge_rules(
                     filled.append("exploreUrl+ruleExplore")
                     break
 
-        # 2. 补齐 ruleSearch / ruleBookInfo 中缺失的展示元数据字段
         for section, safe_fields in (
             ("ruleSearch", _BOOK_SAFE_SEARCH_FIELDS),
             ("ruleBookInfo", _BOOK_SAFE_INFO_FIELDS),
@@ -269,7 +278,6 @@ def safe_merge_rules(
                         filled.append(f"{section}.{field_name}")
                         break
     else:
-        # RSS 源安全补全展示与分类字段
         for field_name in _RSS_SAFE_EXTRA_FIELDS:
             if str(merged.get(field_name) or "").strip():
                 continue
@@ -325,215 +333,219 @@ def probe_source_rules(
             error=f"规则解析失败：{exc}",
         )
 
-    if source_type == "rss":
-        engine = RssSourceEngine(fetcher=fetcher)
+    cm = nullcontext(fetcher) if fetcher is not None else RequestsFetcher(timeout=(6, 18))
+    with cm as active_fetcher:
+        if source_type == "rss":
+            engine = RssSourceEngine(spec, active_fetcher)
+            try:
+                page = engine.articles(None)
+                elapsed = int((time.monotonic() - started) * 1000)
+                count = len(page.items)
+                ok = count > 0
+                summary = f"解析到 {count} 篇文章" if ok else "文章列表为空"
+                error = "" if ok else "未解析到任何文章"
+                step = ProbeStep(
+                    stage="rss",
+                    ok=ok,
+                    elapsed_ms=elapsed,
+                    summary=summary,
+                    error=error,
+                )
+                return CandidateProbeResult(
+                    ok=ok,
+                    stage="rss",
+                    elapsed_ms=elapsed,
+                    summary=summary,
+                    error=error,
+                    steps=[step],
+                    stages_passed=1 if ok else 0,
+                )
+            except Exception as exc:  # noqa: BLE001
+                elapsed = int((time.monotonic() - started) * 1000)
+                step = ProbeStep(stage="rss", ok=False, elapsed_ms=elapsed, error=str(exc))
+                return CandidateProbeResult(
+                    ok=False,
+                    stage="rss",
+                    elapsed_ms=elapsed,
+                    error=str(exc),
+                    steps=[step],
+                    stages_passed=0,
+                )
+
+        engine = BookSourceEngine(spec, active_fetcher)
+        steps: list[ProbeStep] = []
+
+        # 1. search
+        t0 = time.monotonic()
         try:
-            page = engine.articles(spec)
-            elapsed = int((time.monotonic() - started) * 1000)
-            count = len(page.items)
-            ok = count > 0
-            summary = f"解析到 {count} 篇文章" if ok else "文章列表为空"
-            error = "" if ok else "未解析到任何文章"
-            step = ProbeStep(
-                stage="rss",
-                ok=ok,
-                elapsed_ms=elapsed,
-                summary=summary,
-                error=error,
-            )
-            return CandidateProbeResult(
-                ok=ok,
-                stage="rss",
-                elapsed_ms=elapsed,
-                summary=summary,
-                error=error,
-                steps=[step],
-                stages_passed=1 if ok else 0,
-            )
+            hits = engine.search(keyword)
         except Exception as exc:  # noqa: BLE001
-            elapsed = int((time.monotonic() - started) * 1000)
-            step = ProbeStep(stage="rss", ok=False, elapsed_ms=elapsed, error=str(exc))
+            elapsed_step = int((time.monotonic() - t0) * 1000)
+            steps.append(
+                ProbeStep(stage="search", ok=False, elapsed_ms=elapsed_step, error=str(exc))
+            )
             return CandidateProbeResult(
                 ok=False,
-                stage="rss",
-                elapsed_ms=elapsed,
+                stage="search",
+                elapsed_ms=int((time.monotonic() - started) * 1000),
                 error=str(exc),
-                steps=[step],
+                steps=steps,
                 stages_passed=0,
             )
-
-    engine = BookSourceEngine(fetcher=fetcher)
-    steps: list[ProbeStep] = []
-
-    # 1. search
-    t0 = time.monotonic()
-    try:
-        hits = engine.search(spec, keyword)
-    except Exception as exc:  # noqa: BLE001
-        elapsed_step = int((time.monotonic() - t0) * 1000)
-        steps.append(ProbeStep(stage="search", ok=False, elapsed_ms=elapsed_step, error=str(exc)))
-        return CandidateProbeResult(
-            ok=False,
-            stage="search",
-            elapsed_ms=int((time.monotonic() - started) * 1000),
-            error=str(exc),
-            steps=steps,
-            stages_passed=0,
-        )
-    if not hits:
-        elapsed_step = int((time.monotonic() - t0) * 1000)
+        if not hits:
+            elapsed_step = int((time.monotonic() - t0) * 1000)
+            steps.append(
+                ProbeStep(
+                    stage="search",
+                    ok=False,
+                    elapsed_ms=elapsed_step,
+                    summary="0 条结果",
+                    error="搜索返回空列表",
+                )
+            )
+            return CandidateProbeResult(
+                ok=False,
+                stage="search",
+                elapsed_ms=int((time.monotonic() - started) * 1000),
+                summary="0 条结果",
+                error="搜索返回空列表",
+                steps=steps,
+                stages_passed=0,
+            )
+        first = hits[0]
         steps.append(
             ProbeStep(
                 stage="search",
-                ok=False,
-                elapsed_ms=elapsed_step,
-                summary="0 条结果",
-                error="搜索返回空列表",
-            )
-        )
-        return CandidateProbeResult(
-            ok=False,
-            stage="search",
-            elapsed_ms=int((time.monotonic() - started) * 1000),
-            summary="0 条结果",
-            error="搜索返回空列表",
-            steps=steps,
-            stages_passed=0,
-        )
-    first = hits[0]
-    steps.append(
-        ProbeStep(
-            stage="search",
-            ok=True,
-            elapsed_ms=int((time.monotonic() - t0) * 1000),
-            summary=f"命中 {len(hits)} 本，首条：{first.name}",
-        )
-    )
-
-    # 2. book_info
-    t1 = time.monotonic()
-    try:
-        info = engine.book_info(spec, first.book_url, book=first)
-        steps.append(
-            ProbeStep(
-                stage="book_info",
                 ok=True,
-                elapsed_ms=int((time.monotonic() - t1) * 1000),
-                summary=f"书名：{info.name}",
+                elapsed_ms=int((time.monotonic() - t0) * 1000),
+                summary=f"命中 {len(hits)} 本，首条：{first.name}",
             )
         )
-    except Exception as exc:  # noqa: BLE001
-        steps.append(
-            ProbeStep(
+
+        # 2. book_info
+        t1 = time.monotonic()
+        try:
+            info = engine.book_info(first)
+            steps.append(
+                ProbeStep(
+                    stage="book_info",
+                    ok=True,
+                    elapsed_ms=int((time.monotonic() - t1) * 1000),
+                    summary=f"书名：{info.name}",
+                )
+            )
+        except Exception as exc:  # noqa: BLE001
+            steps.append(
+                ProbeStep(
+                    stage="book_info",
+                    ok=False,
+                    elapsed_ms=int((time.monotonic() - t1) * 1000),
+                    error=str(exc),
+                )
+            )
+            return CandidateProbeResult(
+                ok=False,
                 stage="book_info",
-                ok=False,
-                elapsed_ms=int((time.monotonic() - t1) * 1000),
+                elapsed_ms=int((time.monotonic() - started) * 1000),
+                summary=steps[0].summary,
                 error=str(exc),
+                steps=steps,
+                stages_passed=1,
             )
-        )
-        return CandidateProbeResult(
-            ok=False,
-            stage="book_info",
-            elapsed_ms=int((time.monotonic() - started) * 1000),
-            summary=steps[0].summary,
-            error=str(exc),
-            steps=steps,
-            stages_passed=1,
-        )
 
-    # 3. toc
-    t2 = time.monotonic()
-    try:
-        chapters = engine.toc(spec, info)
-    except Exception as exc:  # noqa: BLE001
-        steps.append(
-            ProbeStep(
-                stage="toc",
-                ok=False,
-                elapsed_ms=int((time.monotonic() - t2) * 1000),
-                error=str(exc),
+        # 3. toc
+        t2 = time.monotonic()
+        try:
+            chapters = engine.toc(info)
+        except Exception as exc:  # noqa: BLE001
+            steps.append(
+                ProbeStep(
+                    stage="toc",
+                    ok=False,
+                    elapsed_ms=int((time.monotonic() - t2) * 1000),
+                    error=str(exc),
+                )
             )
-        )
-        return CandidateProbeResult(
-            ok=False,
-            stage="toc",
-            elapsed_ms=int((time.monotonic() - started) * 1000),
-            summary=steps[-2].summary,
-            error=str(exc),
-            steps=steps,
-            stages_passed=2,
-        )
-    if not chapters:
-        steps.append(
-            ProbeStep(
-                stage="toc",
+            return CandidateProbeResult(
                 ok=False,
-                elapsed_ms=int((time.monotonic() - t2) * 1000),
-                summary="0 章",
+                stage="toc",
+                elapsed_ms=int((time.monotonic() - started) * 1000),
+                summary=steps[-2].summary,
+                error=str(exc),
+                steps=steps,
+                stages_passed=2,
+            )
+        if not chapters:
+            steps.append(
+                ProbeStep(
+                    stage="toc",
+                    ok=False,
+                    elapsed_ms=int((time.monotonic() - t2) * 1000),
+                    summary="0 章",
+                    error="目录解析为空",
+                )
+            )
+            return CandidateProbeResult(
+                ok=False,
+                stage="toc",
+                elapsed_ms=int((time.monotonic() - started) * 1000),
+                summary="目录为空",
                 error="目录解析为空",
+                steps=steps,
+                stages_passed=2,
+            )
+        steps.append(
+            ProbeStep(
+                stage="toc",
+                ok=True,
+                elapsed_ms=int((time.monotonic() - t2) * 1000),
+                summary=f"共 {len(chapters)} 章，首章：{chapters[0].name}",
             )
         )
-        return CandidateProbeResult(
-            ok=False,
-            stage="toc",
-            elapsed_ms=int((time.monotonic() - started) * 1000),
-            summary="目录为空",
-            error="目录解析为空",
-            steps=steps,
-            stages_passed=2,
-        )
-    steps.append(
-        ProbeStep(
-            stage="toc",
-            ok=True,
-            elapsed_ms=int((time.monotonic() - t2) * 1000),
-            summary=f"共 {len(chapters)} 章，首章：{chapters[0].name}",
-        )
-    )
 
-    # 4. content
-    t3 = time.monotonic()
-    try:
-        content = engine.content(spec, chapters[0], book=info)
-        preview = (content.text or "").strip().replace("\n", " ")[:100]
-        ok = bool(preview)
-        steps.append(
-            ProbeStep(
-                stage="content",
+        # 4. content
+        t3 = time.monotonic()
+        try:
+            content = engine.content(chapters[0], info=info)
+            preview = (content.text or "").strip().replace("\n", " ")[:100]
+            ok = bool(preview)
+            steps.append(
+                ProbeStep(
+                    stage="content",
+                    ok=ok,
+                    elapsed_ms=int((time.monotonic() - t3) * 1000),
+                    summary=f"正文 {len(content.text or '')} 字：{preview}" if ok else "正文为空",
+                    error="" if ok else "正文解析为空",
+                )
+            )
+            total_ms = int((time.monotonic() - started) * 1000)
+            return CandidateProbeResult(
                 ok=ok,
-                elapsed_ms=int((time.monotonic() - t3) * 1000),
-                summary=f"正文 {len(content.text or '')} 字：{preview}" if ok else "正文为空",
-                error="" if ok else "正文解析为空",
-            )
-        )
-        total_ms = int((time.monotonic() - started) * 1000)
-        return CandidateProbeResult(
-            ok=ok,
-            stage="content",
-            elapsed_ms=total_ms,
-            summary=steps[-1].summary,
-            error="" if ok else "正文解析为空",
-            steps=steps,
-            stages_passed=4 if ok else 3,
-        )
-    except Exception as exc:  # noqa: BLE001
-        steps.append(
-            ProbeStep(
                 stage="content",
-                ok=False,
-                elapsed_ms=int((time.monotonic() - t3) * 1000),
-                error=str(exc),
+                elapsed_ms=total_ms,
+                summary=steps[-1].summary,
+                error="" if ok else "正文解析为空",
+                steps=steps,
+                stages_passed=4 if ok else 3,
             )
-        )
-        return CandidateProbeResult(
-            ok=False,
-            stage="content",
-            elapsed_ms=int((time.monotonic() - started) * 1000),
-            summary=steps[-2].summary,
-            error=str(exc),
-            steps=steps,
-            stages_passed=3,
-        )
+        except Exception as exc:  # noqa: BLE001
+            steps.append(
+                ProbeStep(
+                    stage="content",
+                    ok=False,
+                    elapsed_ms=int((time.monotonic() - t3) * 1000),
+                    error=str(exc),
+                )
+            )
+            return CandidateProbeResult(
+                ok=False,
+                stage="content",
+                elapsed_ms=int((time.monotonic() - started) * 1000),
+                summary=steps[-2].summary,
+                error=str(exc),
+                steps=steps,
+                stages_passed=3,
+            )
 
 
 def race_candidate_rules(
@@ -586,18 +598,227 @@ def race_candidate_rules(
     return ranked
 
 
+# ------------------------------------------------------------------ L3 诊断式 AI 合并
+
+
+def resolve_llm_merge_config(
+    *,
+    api_key: Optional[str] = None,
+    base_url: Optional[str] = None,
+    model: Optional[str] = None,
+) -> tuple[str, str, str]:
+    """解析 L3 AI 合并的模型配置：显式参数 > config.toml [llm]/[merge] > funsecret > env。"""
+    resolved_key = (
+        api_key
+        or config.resolve_setting(
+            "llm_api_key",
+            candidates=(("llm", "api_key"), ("merge", "api_key")),
+            secret=("source", "merge", "api_key"),
+        )
+        or os.getenv("FUNREAD_LLM_API_KEY")
+        or ""
+    )
+    resolved_base = (
+        base_url
+        or config.resolve_setting(
+            "llm_base_url",
+            candidates=(("llm", "base_url"), ("merge", "base_url")),
+            secret=("source", "merge", "base_url"),
+        )
+        or os.getenv("FUNREAD_LLM_BASE_URL")
+        or ""
+    )
+    resolved_model = (
+        model
+        or config.resolve_setting(
+            "llm_model",
+            candidates=(("llm", "model"), ("merge", "model")),
+            secret=("source", "merge", "model"),
+        )
+        or os.getenv("FUNREAD_LLM_MODEL")
+        or ""
+    )
+    return (
+        str(resolved_key).strip(),
+        str(resolved_base).strip().rstrip("/"),
+        str(resolved_model).strip(),
+    )
+
+
+def is_ai_merge_configured() -> bool:
+    key, base, model = resolve_llm_merge_config()
+    return bool(key and base and model)
+
+
+def _extract_json_object(content: str) -> dict[str, Any]:
+    text = (content or "").strip()
+    if text.startswith("```"):
+        match = re.search(r"```(?:json)?\s*(\{.*\})\s*```", text, re.DOTALL)
+        if match:
+            text = match.group(1)
+    start = text.find("{")
+    end = text.rfind("}")
+    if start < 0 or end < start:
+        raise ValueError("模型返回内容中未找到 JSON 对象")
+    parsed = json.loads(text[start : end + 1])
+    if not isinstance(parsed, dict):
+        raise ValueError("模型返回内容不是 JSON 对象")
+    return parsed
+
+
+@dataclass(frozen=True)
+class AiMergeResult:
+    ok: bool
+    verified: bool
+    reason: str
+    merged_rules: dict[str, Any]
+    probe_stage: str = ""
+    probe_elapsed_ms: int = 0
+    probe_summary: str = ""
+    probe_error: str = ""
+
+
+def ai_merge_candidates(
+    candidates: list[dict[str, Any]],
+    *,
+    source_type: str = "book",
+    expected_hostname: str = "",
+    keyword: str = "斗破",
+    verify: bool = True,
+    api_key: Optional[str] = None,
+    base_url: Optional[str] = None,
+    model: Optional[str] = None,
+    timeout: tuple[int, int] = (8, 90),
+    llm_call: Optional[Callable[[str], str]] = None,
+    probe_fn: Optional[Callable[[dict[str, Any], str, str], CandidateProbeResult]] = None,
+) -> AiMergeResult:
+    """L3 诊断式 AI 合并（带域名防篡改校验 + 强制实测验证门禁）。
+
+    `candidates` 每项形状：`{"id": int, "rules": dict, "probe_ok": bool|None, "probe_stage": str, "probe_summary": str, "probe_error": str}`。
+    """
+    if len(candidates) < 2:
+        raise ValueError("至少需要 2 个候选版本才能执行 AI 合并")
+
+    # 限制最多 6 个候选，控制上下文长度并优先保留高信息量版本
+    trimmed = candidates[:6]
+    diff_fields = compute_candidate_diff(
+        [item["rules"] for item in trimmed], source_type=source_type
+    )
+    prompt_items = [
+        {
+            "candidate_id": item.get("id"),
+            "probe_ok": item.get("probe_ok"),
+            "probe_stage": item.get("probe_stage") or "",
+            "probe_summary": item.get("probe_summary") or "",
+            "probe_error": item.get("probe_error") or "",
+            "rules": canonicalize_source_rules(item["rules"], source_type=source_type),
+        }
+        for item in trimmed
+    ]
+    url_key = "bookSourceUrl" if source_type == "book" else "sourceUrl"
+    prompt = (
+        "你是 Legado 阅读源诊断与合并专家。下面给出同一站点的多个候选版本及其真实探测诊断日志。\n"
+        "请结合每个候选在各阶段（search / book_info / toc / content 或 rss）的成败情况，"
+        "取长补短合成一个最优的单条规则 JSON。\n"
+        "硬性约束：\n"
+        f"1. 不得篡改站点域名（{url_key} 必须保持 hostname={expected_hostname or '与输入一致'}）。\n"
+        "2. 优先保留已通过探测阶段的规则片段（例如 A 版本搜索通、B 版本正文通，就组合两者）。\n"
+        "3. 禁止输出 Markdown 代码块或多余文字，只返回一个 JSON 对象："
+        '{"reason":"简短中文说明合并思路","rules":{合并后的完整源对象}}。\n'
+        f"source_type={source_type}\n"
+        f"diff_fields={json.dumps(diff_fields, ensure_ascii=False)}\n"
+        f"candidates={json.dumps(prompt_items, ensure_ascii=False, separators=(',', ':'))}"
+    )
+
+    if llm_call is not None:
+        raw_response = llm_call(prompt)
+    else:
+        key, base, mdl = resolve_llm_merge_config(api_key=api_key, base_url=base_url, model=model)
+        if not (key and base and mdl):
+            raise RuntimeError("尚未配置 AI 合并模型服务（[llm] api_key / base_url / model）")
+        payload = {
+            "model": mdl,
+            "temperature": 0,
+            "messages": [
+                {
+                    "role": "system",
+                    "content": '只返回紧凑 JSON 对象：{"reason": "...", "rules": {...}}',
+                },
+                {"role": "user", "content": prompt},
+            ],
+            "response_format": {"type": "json_object"},
+        }
+        resp = requests.post(
+            f"{base}/chat/completions",
+            headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+            json=payload,
+            timeout=timeout,
+        )
+        if resp.status_code == 400:
+            payload.pop("response_format", None)
+            resp = requests.post(
+                f"{base}/chat/completions",
+                headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+                json=payload,
+                timeout=timeout,
+            )
+        resp.raise_for_status()
+        body = resp.json()
+        raw_response = str(body["choices"][0]["message"]["content"])
+
+    parsed = _extract_json_object(raw_response)
+    reason = str(parsed.get("reason") or "AI 诊断合并完成")[:500]
+    proposed = parsed.get("rules") if isinstance(parsed.get("rules"), dict) else parsed
+    if not isinstance(proposed, dict) or not proposed.get(url_key):
+        raise ValueError(f"模型返回的合并规则缺少必需字段 {url_key}")
+
+    proposed_clean = strip_storage_bloat(proposed)
+    actual_host = url_to_hostname(str(proposed_clean.get(url_key) or ""))
+    if expected_hostname and actual_host != expected_hostname:
+        raise ValueError(
+            f"安全拦截：模型篡改了站点域名（期望 {expected_hostname}，实际 {actual_host}）"
+        )
+    # 校验规则可被引擎正常装载
+    load_source(proposed_clean, source_type=source_type)
+
+    if not verify:
+        return AiMergeResult(
+            ok=True,
+            verified=False,
+            reason=reason,
+            merged_rules=proposed_clean,
+        )
+
+    runner = probe_fn or (lambda raw, st, kw: probe_source_rules(raw, source_type=st, keyword=kw))
+    probe = runner(proposed_clean, source_type, keyword)
+    return AiMergeResult(
+        ok=probe.ok,
+        verified=probe.ok,
+        reason=reason,
+        merged_rules=proposed_clean,
+        probe_stage=probe.stage,
+        probe_elapsed_ms=probe.elapsed_ms,
+        probe_summary=probe.summary,
+        probe_error=probe.error,
+    )
+
+
 __all__ = [
+    "AiMergeResult",
     "BOOK_CORE_FIELDS",
     "CandidateProbeResult",
     "NON_SEMANTIC_FIELDS",
     "ProbeStep",
     "RSS_CORE_FIELDS",
+    "ai_merge_candidates",
     "canonicalize_source_rules",
     "compute_candidate_diff",
     "compute_candidate_quality",
     "compute_semantic_md5",
+    "is_ai_merge_configured",
     "probe_source_rules",
     "race_candidate_rules",
+    "resolve_llm_merge_config",
     "safe_merge_rules",
     "strip_storage_bloat",
 ]
