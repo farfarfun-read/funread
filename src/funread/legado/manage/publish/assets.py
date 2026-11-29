@@ -5,6 +5,7 @@ from __future__ import annotations
 import html
 import json
 from typing import Any
+from urllib.parse import quote
 
 # 内置 SVG 图标集（零外链依赖，统一 FunRead 钴蓝品牌色与语义配色）
 SVG_ASSETS: dict[str, str] = {
@@ -183,9 +184,16 @@ _COMMON_JS = """
   const mirrors = cfg.mirrors || {};
   const mirrorKeys = Object.keys(mirrors);
 
-  let client = localStorage.getItem(CLIENT_KEY) || "funread";
+  function safeGet(k) {
+    try { return localStorage.getItem(k); } catch (_) { return null; }
+  }
+  function safeSet(k, v) {
+    try { localStorage.setItem(k, v); } catch (_) {}
+  }
+
+  let client = safeGet(CLIENT_KEY) || "funread";
   if (client !== "funread" && client !== "legado") client = "funread";
-  let mirror = localStorage.getItem(MIRROR_KEY) || mirrorKeys[0] || "pages";
+  let mirror = safeGet(MIRROR_KEY) || mirrorKeys[0] || "pages";
   if (!mirrors[mirror]) mirror = mirrorKeys[0] || "pages";
 
   function baseUrl() {
@@ -243,14 +251,14 @@ _COMMON_JS = """
   document.querySelectorAll("[data-seg-client]").forEach(btn => {
     btn.addEventListener("click", () => {
       client = btn.dataset.segClient;
-      localStorage.setItem(CLIENT_KEY, client);
+      safeSet(CLIENT_KEY, client);
       refreshLinks();
     });
   });
   document.querySelectorAll("[data-seg-mirror]").forEach(btn => {
     btn.addEventListener("click", () => {
       mirror = btn.dataset.segMirror;
-      localStorage.setItem(MIRROR_KEY, mirror);
+      safeSet(MIRROR_KEY, mirror);
       refreshLinks();
     });
   });
@@ -312,12 +320,26 @@ def _render_controls(mirrors: dict[str, str]) -> str:
     )
 
 
-def _render_update_banner() -> str:
+def _static_import_href(client: str, kind: str, default_base: str, rel_path: str) -> str:
+    abs_url = f"{default_base.rstrip('/')}/{rel_path.lstrip('/')}"
+    encoded = quote(abs_url, safe="")
+    scheme = "legado" if client == "legado" else "funread"
+    return f"{scheme}://import/{kind}?src={encoded}"
+
+
+def _render_update_banner(default_base: str) -> str:
+    funread_href = html.escape(
+        _static_import_href("funread", "rssSource", default_base, "entry.json")
+    )
+    legado_href = html.escape(
+        _static_import_href("legado", "rssSource", default_base, "entry.json")
+    )
     return (
         '<div id="update-banner" class="banner">'
         "  <span>检测到新版 FunRead 订阅源入口（含新频道或新线路），点击即可原地覆盖升级：</span>"
         '  <div class="actions">'
-        '    <a class="btn btn-primary" data-import-path="entry.json" data-import-kind="rssSource" href="#">一键更新订阅源</a>'
+        f'    <a class="btn btn-primary" data-import-path="entry.json" data-import-kind="rssSource" data-import-client="funread" href="{funread_href}">FunRead 更新订阅源</a>'
+        f'    <a class="btn btn-soft" data-import-path="entry.json" data-import-kind="rssSource" data-import-client="legado" href="{legado_href}">阅读 更新订阅源</a>'
         "  </div>"
         "</div>"
     )
@@ -356,9 +378,8 @@ def render_bucket_html(
             "  </div>"
             f'  <div class="item-sub">{html.escape(p.get("summary") or "")}</div>'
             '  <div class="actions">'
-            f'    <a class="btn btn-primary" data-import-path="{html.escape(p["rel_path"])}" data-import-kind="{import_kind}" href="#">一键导入</a>'
-            f'    <a class="btn btn-soft" data-import-path="{html.escape(p["rel_path"])}" data-import-kind="{import_kind}" data-import-client="funread" href="#">FunRead 导入</a>'
-            f'    <a class="btn btn-soft" data-import-path="{html.escape(p["rel_path"])}" data-import-kind="{import_kind}" data-import-client="legado" href="#">阅读(Legado) 导入</a>'
+            f'    <a class="btn btn-primary" data-import-path="{html.escape(p["rel_path"])}" data-import-kind="{import_kind}" data-import-client="funread" href="{html.escape(_static_import_href("funread", import_kind, default_base, p["rel_path"]))}">FunRead 导入</a>'
+            f'    <a class="btn btn-soft" data-import-path="{html.escape(p["rel_path"])}" data-import-kind="{import_kind}" data-import-client="legado" href="{html.escape(_static_import_href("legado", import_kind, default_base, p["rel_path"]))}">阅读(Legado) 导入</a>'
             f'    <button type="button" class="btn btn-ghost" data-copy-path="{html.escape(p["rel_path"])}">复制链接</button>'
             "  </div>"
             "</article>"
@@ -366,6 +387,10 @@ def render_bucket_html(
         )
     else:
         cards_html = '<div class="card item-sub">当前分组暂无可发布源，待 B 端合并与实测通过后会自动同步。</div>'
+
+    entry_funread_href = html.escape(
+        _static_import_href("funread", "rssSource", default_base, "entry.json")
+    )
 
     return f"""<!DOCTYPE html>
 <html lang="zh-CN">
@@ -377,7 +402,7 @@ def render_bucket_html(
 </head>
 <body>
   <main class="wrap">
-    {_render_update_banner()}
+    {_render_update_banner(default_base)}
     <section class="card hero">
       <div>
         <h1>{html.escape(title)}</h1>
@@ -390,7 +415,7 @@ def render_bucket_html(
       </div>
       <div class="actions">
         <a class="btn btn-ghost" href="../../index.html">返回总览</a>
-        <a class="btn btn-soft" data-import-path="entry.json" data-import-kind="rssSource" href="#">更新订阅源</a>
+        <a class="btn btn-soft" data-import-path="entry.json" data-import-kind="rssSource" href="{entry_funread_href}">更新订阅源</a>
       </div>
     </section>
     {_render_controls(mirrors)}
@@ -438,6 +463,13 @@ def render_portal_html(
         for b in buckets
     )
 
+    entry_funread_href = html.escape(
+        _static_import_href("funread", "rssSource", default_base, "entry.json")
+    )
+    entry_legado_href = html.escape(
+        _static_import_href("legado", "rssSource", default_base, "entry.json")
+    )
+
     return f"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -448,7 +480,7 @@ def render_portal_html(
 </head>
 <body>
   <main class="wrap">
-    {_render_update_banner()}
+    {_render_update_banner(default_base)}
     <section class="card hero">
       <div>
         <h1>FunRead 静态源订阅中心</h1>
@@ -469,8 +501,8 @@ def render_portal_html(
         导入后在 App「订阅」页即可直接浏览精选书源、人工锁定源、发现书源与精选 RSS，并随时点击更新订阅源自身。
       </div>
       <div class="actions">
-        <a class="btn btn-primary" data-import-path="entry.json" data-import-kind="rssSource" data-import-client="funread" href="#">FunRead App 导入订阅源</a>
-        <a class="btn btn-soft" data-import-path="entry.json" data-import-kind="rssSource" data-import-client="legado" href="#">开源阅读 (Legado) 导入订阅源</a>
+        <a class="btn btn-primary" data-import-path="entry.json" data-import-kind="rssSource" data-import-client="funread" href="{entry_funread_href}">FunRead App 导入订阅源</a>
+        <a class="btn btn-soft" data-import-path="entry.json" data-import-kind="rssSource" data-import-client="legado" href="{entry_legado_href}">开源阅读 (Legado) 导入订阅源</a>
         <button type="button" class="btn btn-ghost" data-copy-path="entry.json">复制 entry.json 地址</button>
       </div>
     </section>

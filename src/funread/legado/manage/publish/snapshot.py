@@ -27,7 +27,7 @@ if TYPE_CHECKING:
 DEFAULT_PUBLISH_REPO = "farfarfun-read/funread-cache"
 DEFAULT_PUBLISH_BRANCH = "master"
 DEFAULT_DIST_DIR = "dist"
-ENTRY_SCHEMA_VERSION = 1
+ENTRY_SCHEMA_VERSION = 2
 DEFAULT_PART_MAX_ITEMS = 200
 DEFAULT_PART_MAX_BYTES = 1_500_000  # 1.5 MB
 
@@ -607,6 +607,8 @@ def build_publish_snapshot(
     )
 
     # 永久主入口 entry.json（sourceUrl 永久锁定，支持原地覆盖自更新）
+    # 注意：绝不能配置 `ruleDescription`！Legado / FunRead App 只要发现 article.description 非空，
+    # 就会把 description 当正文直接渲染而跳过打开 `ruleLink`（index.html），导致看不到导入按钮。
     sort_lines = [
         f"{tab_label}::{base_url}{rel_path}" for _key, tab_label, rel_path in catalog_routes
     ]
@@ -619,13 +621,14 @@ def build_publish_snapshot(
             "sourceGroup": "FunRead",
             "customOrder": -9999999,
             "enabled": True,
+            "enableJs": True,
             "singleUrl": False,
-            "loadWithBaseUrl": False,
+            "loadWithBaseUrl": True,
+            "lastUpdateTime": int(ts.timestamp() * 1000),
             "sortUrl": "\n".join(sort_lines),
             "ruleArticles": "$.items[*]",
             "ruleTitle": "$.title",
             "rulePubDate": "$.updated_at",
-            "ruleDescription": "$.summary",
             "ruleImage": "$.cover",
             "ruleLink": "$.page_url",
         }

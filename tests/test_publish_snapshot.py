@@ -115,11 +115,14 @@ def test_build_and_preview_publish_snapshot(tmp_path: Path):
     assert "catalogs/meta.json" in bundle.files
     assert "assets/logo.svg" in bundle.files
 
-    # 验证 entry.json 固定主入口（sourceUrl 永久锁定，无 gitee 死链）
+    # 验证 entry.json 固定主入口（sourceUrl 永久锁定，无 gitee 死链，绝不配置 ruleDescription 以免阻断打开网页）
     entry = json.loads(bundle.files["entry.json"].decode("utf-8"))
     assert len(entry) == 1
     assert entry[0]["sourceUrl"] == cfg.entry_url
     assert entry[0]["ruleArticles"] == "$.items[*]"
+    assert "ruleDescription" not in entry[0]
+    assert entry[0]["enableJs"] is True
+    assert entry[0]["loadWithBaseUrl"] is True
     assert "gitee.com" not in entry[0]["sortUrl"]
     assert "catalogs/book-verified.json" in entry[0]["sortUrl"]
     assert "catalogs/meta.json" in entry[0]["sortUrl"]
@@ -131,10 +134,15 @@ def test_build_and_preview_publish_snapshot(tmp_path: Path):
     assert "lastUpdateTime" not in verified_part1[0]
     assert "FunRead·精选" in verified_part1[0]["bookSourceGroup"]
 
-    # 验证 HTML 页同时包含 FunRead 与 Legado 双端导入支持及自更新横幅
+    # 验证 HTML 页同时包含静态直出 FunRead 与 Legado 双端导入链接（零 href="#" 占位）及自更新横幅
     portal_html = bundle.files["index.html"].decode("utf-8")
-    assert "funread://import/" in portal_html
-    assert "legado://import/" in portal_html
+    bucket_html = bundle.files["book/verified/index.html"].decode("utf-8")
+    assert 'href="funread://import/rssSource?src=' in portal_html
+    assert 'href="legado://import/rssSource?src=' in portal_html
+    assert 'href="funread://import/bookSource?src=' in bucket_html
+    assert 'href="legado://import/bookSource?src=' in bucket_html
+    assert 'href="#"' not in portal_html
+    assert 'href="#"' not in bucket_html
     assert "update-banner" in portal_html
     assert "gitee" not in portal_html.lower()
     assert f"?sv={ENTRY_SCHEMA_VERSION}" in portal_html
