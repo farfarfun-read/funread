@@ -3,13 +3,16 @@
 import hashlib
 import json
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Callable, Iterator, Literal
+from urllib.parse import urlsplit
 
 import requests
 from farlog import getLogger
+from requests.adapters import HTTPAdapter
 from sqlalchemy import (
     Boolean,
     DateTime,
@@ -334,21 +337,91 @@ def _iter_source_urls(record: SourceListRecord) -> Iterator[str]:
         yield record.url.replace("{id}", str(source_id))
 
 
-def download_source_list_url(url: str, timeout: int = 30) -> Any:
+_DEFAULT_FETCH_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Accept": "application/json, text/plain, */*",
+}
+
+_RATE_LIMIT_HTML_HINTS = (
+    "频繁",
+    "限流",
+    "访问过快",
+    "请求过多",
+    "rate limit",
+    "too many requests",
+    "access denied",
+    "cloudflare",
+    "captcha",
+    "安全验证",
+    "人机验证",
+    "502 bad gateway",
+    "503 service",
+    "504 gateway",
+)
+
+
+def _host_cache_key(url: str) -> tuple[str, str, int | None]:
+    parsed = urlsplit(url.strip())
+    return (
+        (parsed.scheme or "").lower(),
+        (parsed.hostname or "").strip().lower().rstrip("."),
+        parsed.port,
+    )
+
+
+def _validate_public_url_cached(
+    url: str,
+    validated_hosts: set[tuple[str, str, int | None]] | None = None,
+    lock: Any = None,
+) -> None:
     from funread.legado.net.ssrf import validate_public_url
 
+    if validated_hosts is None:
+        validate_public_url(url)
+        return
+    key = _host_cache_key(url)
+    if key[1]:
+        if lock is not None:
+            with lock:
+                if key in validated_hosts:
+                    return
+        elif key in validated_hosts:
+            return
     validate_public_url(url)
-    with requests.get(url, timeout=timeout, stream=True) as response:
+    if key[1]:
+        if lock is not None:
+            with lock:
+                validated_hosts.add(key)
+        else:
+            validated_hosts.add(key)
+
+
+def download_source_list_url(
+    url: str,
+    timeout: int = 30,
+    *,
+    session: requests.Session | None = None,
+    validated_hosts: set[tuple[str, str, int | None]] | None = None,
+    validate_lock: Any = None,
+) -> Any:
+    _validate_public_url_cached(url, validated_hosts=validated_hosts, lock=validate_lock)
+    getter = session.get if session is not None else requests.get
+    with getter(url, timeout=timeout, stream=True) as response:
         response.raise_for_status()
         final_url = getattr(response, "url", None)
         if isinstance(final_url, str) and final_url and final_url != url:
-            validate_public_url(final_url)
+            _validate_public_url_cached(
+                final_url, validated_hosts=validated_hosts, lock=validate_lock
+            )
         body = bytearray()
         for chunk in response.iter_content(64 * 1024):
             body.extend(chunk)
             if len(body) > MAX_SOURCE_LIST_BYTES:
                 raise ValueError("采集源文件超过 16 MiB")
-        return json.loads(body)
+        return json.loads(body.decode("utf-8-sig"))
 
 
 def fetch_source_list_data(record: SourceListRecord, timeout: int = 30) -> list[Any]:
@@ -393,6 +466,10 @@ class IncrementalCollectResult:
     new_stop: int
     new_cursor: int | None
     history_done: bool
+    new_errors: int = 0
+    history_errors: int = 0
+    aborted_by_errors: bool = False
+    sample_errors: tuple[str, ...] = ()
 
     @property
     def total_hits(self) -> int:
@@ -401,6 +478,10 @@ class IncrementalCollectResult:
     @property
     def total_items(self) -> int:
         return self.new_items + self.history_items
+
+    @property
+    def total_errors(self) -> int:
+        return self.new_errors + self.history_errors
 
 
 def is_incremental_source(record: SourceListRecord) -> bool:
@@ -424,6 +505,30 @@ def _is_valid_source_payload(payload: Any) -> bool:
     return False
 
 
+def _classify_fetch_error(exc: Exception) -> tuple[Literal["missing", "error"], bool, str]:
+    """Distinguish a genuinely absent ID from a network/rate-limit/SSRF failure.
+
+    Returns ``(kind, retryable, summary)``.
+    """
+    if isinstance(exc, requests.HTTPError):
+        code = exc.response.status_code if exc.response is not None else None
+        if code in (404, 410):
+            return "missing", False, f"HTTP {code}"
+        retryable = code in (408, 425, 429, 500, 502, 503, 504, 520, 521, 522, 524)
+        return "error", retryable, f"HTTP {code or 'error'}"
+
+    if isinstance(exc, json.JSONDecodeError):
+        doc = (getattr(exc, "doc", "") or "")[:4096].lower()
+        if any(hint in doc for hint in _RATE_LIMIT_HTML_HINTS):
+            return "error", True, "源站触发限流或安全拦截（返回提示页）"
+        return "missing", False, "非 JSON / 数据不存在"
+
+    if isinstance(exc, (requests.Timeout, requests.ConnectionError)):
+        return "error", True, f"{type(exc).__name__}: {str(exc)[:140]}"
+
+    return "error", False, f"{type(exc).__name__}: {str(exc)[:160]}"
+
+
 def collect_incremental_source_list(
     record: SourceListRecord,
     *,
@@ -431,8 +536,12 @@ def collect_incremental_source_list(
     history_limit: int = 200,
     max_new_ids: int = 500,
     max_consecutive_misses: int = 30,
-    max_workers: int = 4,
-    timeout: int = 15,
+    max_workers: int = 2,
+    timeout: int = 30,
+    max_retries: int = 2,
+    retry_backoff_base: float = 0.6,
+    request_interval: float | None = None,
+    max_consecutive_errors: int = 12,
     download_fn: Callable[[str, int], Any] | None = None,
     on_batch: Callable[[list[Any], int, int | None], None] | None = None,
     on_progress: Callable[[int, int, str], None] | None = None,
@@ -441,7 +550,7 @@ def collect_incremental_source_list(
 
     Phase 1 (incremental frontier, runs first when enabled):
         Probes upward from ``record.increment_stop`` (``stop, stop+1, ...``) and
-        stops early after ``max_consecutive_misses`` consecutive empty/failed IDs
+        stops early after ``max_consecutive_misses`` consecutive empty/missing IDs
         or ``max_new_ids`` total probes. Advances ``new_stop = max_valid_id + 1``
         whenever higher valid IDs are discovered.
 
@@ -449,19 +558,32 @@ def collect_incremental_source_list(
         Sweeps downward from ``record.increment_cursor`` (or ``original_stop`` on
         the first run) toward ``record.increment_start``, processing at most
         ``history_limit`` IDs per run (``<= 0`` means full remaining range).
-        Reports updated ``(batch, new_stop, new_cursor)`` to ``on_batch`` after
-        each chunk so interrupted backfills resume cleanly.
+
+    Resilience guarantees:
+        - Distinguishes missing/deleted IDs (HTTP 404/410, non-JSON empty pages)
+          from real errors (HTTP 429/5xx, timeouts, connection resets, SSRF/Fake-IP).
+        - Retries transient errors with exponential backoff using a pooled HTTP session.
+        - Never advances ``increment_cursor`` past errored IDs in a chunk, and
+          trips a circuit breaker after ``max_consecutive_errors`` so failing
+          networks/proxies surface the exact error instead of silently skipping data.
     """
     start = record.increment_start
     stop = record.increment_stop
     if start is None or stop is None or start >= stop or "{id}" not in record.url:
         raise ValueError("incrementing sources require {id} and a valid start/stop range")
 
-    fetcher = download_fn or download_source_list_url
     workers = max(1, min(16, int(max_workers)))
     max_misses = max(1, int(max_consecutive_misses))
     new_budget = max(0, int(max_new_ids))
     hist_limit = int(history_limit)
+    retries = max(0, int(max_retries))
+    backoff_base = max(0.0, float(retry_backoff_base))
+    err_limit = max(1, int(max_consecutive_errors))
+    pacing = (
+        0.0
+        if request_interval is None and download_fn is not None
+        else max(0.0, 0.08 if request_interval is None else float(request_interval))
+    )
 
     original_stop = int(stop)
     start_id = int(start)
@@ -470,17 +592,52 @@ def collect_incremental_source_list(
         int(record.increment_cursor) if record.increment_cursor is not None else None
     )
 
-    def _fetch_one(sid: int) -> tuple[int, Any | None]:
+    http_session: requests.Session | None = None
+    validated_hosts: set[tuple[str, str, int | None]] | None = None
+    validate_lock: Any = None
+    if download_fn is None:
+        http_session = requests.Session()
+        http_session.headers.update(_DEFAULT_FETCH_HEADERS)
+        adapter = HTTPAdapter(pool_connections=workers + 2, pool_maxsize=workers + 2)
+        http_session.mount("http://", adapter)
+        http_session.mount("https://", adapter)
+        validated_hosts = set()
+        validate_lock = threading.Lock()
+
+    def _call_fetch(url: str) -> Any:
+        if download_fn is not None:
+            return download_fn(url, timeout)
+        return download_source_list_url(
+            url,
+            timeout=timeout,
+            session=http_session,
+            validated_hosts=validated_hosts,
+            validate_lock=validate_lock,
+        )
+
+    def _fetch_one(sid: int) -> tuple[int, Literal["hit", "missing", "error"], Any | None, str]:
         url = record.url.replace("{id}", str(sid))
-        try:
-            payload = fetcher(url, timeout)
-        except Exception:
-            return sid, None
-        return sid, payload if _is_valid_source_payload(payload) else None
+        if pacing > 0:
+            time.sleep(pacing)
+        attempt = 0
+        while True:
+            try:
+                payload = _call_fetch(url)
+            except Exception as exc:
+                kind, retryable, summary = _classify_fetch_error(exc)
+                if kind == "error" and retryable and attempt < retries:
+                    attempt += 1
+                    if backoff_base > 0:
+                        time.sleep(backoff_base * (2 ** (attempt - 1)))
+                    continue
+                return sid, kind, None, summary
+            if _is_valid_source_payload(payload):
+                return sid, "hit", payload, ""
+            return sid, "missing", None, ""
 
     def _fetch_chunk(
         ids: list[int], executor: ThreadPoolExecutor | None
-    ) -> list[tuple[int, Any | None]]:
+    ) -> list[tuple[int, Literal["hit", "missing", "error"], Any | None, str]]:
         if not ids:
             return []
         if executor is None or len(ids) == 1:
@@ -497,9 +654,24 @@ def collect_incremental_source_list(
     new_probed = 0
     new_hits = 0
     new_items = 0
+    new_errors = 0
     history_probed = 0
     history_hits = 0
     history_items = 0
+    history_errors = 0
+    aborted_by_errors = False
+    sample_errors: list[str] = []
+
+    def _record_error(summary: str) -> None:
+        if summary and summary not in sample_errors and len(sample_errors) < 3:
+            sample_errors.append(summary)
+
+    def _error_suffix() -> str:
+        total_err = new_errors + history_errors
+        if total_err <= 0:
+            return ""
+        first = f"（{sample_errors[0]}）" if sample_errors else ""
+        return f" · 异常 {total_err} 次{first}"
 
     executor: ThreadPoolExecutor | None = (
         ThreadPoolExecutor(max_workers=workers) if workers > 1 else None
@@ -509,30 +681,45 @@ def collect_incremental_source_list(
         if run_incremental:
             probe_id = original_stop
             consecutive_misses = 0
+            consecutive_errors = 0
             inc_chunk_size = 1 if workers == 1 else workers * 2
             est_phase1_total = max(1, min(new_budget, max_misses * 2) + planned_history)
 
-            while new_probed < new_budget and consecutive_misses < max_misses:
+            while (
+                new_probed < new_budget
+                and consecutive_misses < max_misses
+                and consecutive_errors < err_limit
+            ):
                 step = min(
                     inc_chunk_size,
                     new_budget - new_probed,
                     max_misses - consecutive_misses,
+                    err_limit - consecutive_errors,
                 )
                 chunk_ids = list(range(probe_id, probe_id + step))
                 probe_id += step
 
                 batch_payloads: list[Any] = []
                 prev_stop = new_stop
-                for sid, payload in _fetch_chunk(chunk_ids, executor):
+                for sid, kind, payload, err_msg in _fetch_chunk(chunk_ids, executor):
                     new_probed += 1
-                    if payload is not None:
+                    if kind == "hit" and payload is not None:
                         consecutive_misses = 0
+                        consecutive_errors = 0
                         new_hits += 1
                         new_items += max(0, count_source_items(payload))
                         batch_payloads.append(payload)
                         if sid + 1 > new_stop:
                             new_stop = sid + 1
+                    elif kind == "error":
+                        new_errors += 1
+                        consecutive_errors += 1
+                        _record_error(err_msg)
+                        if consecutive_errors >= err_limit:
+                            aborted_by_errors = True
+                            break
                     else:
+                        consecutive_errors = 0
                         consecutive_misses += 1
                         if consecutive_misses >= max_misses:
                             break
@@ -545,11 +732,12 @@ def collect_incremental_source_list(
                     detail = (
                         f"阶段 1 增量追新：已探测 {new_probed}，命中 {new_hits}（{new_items} 条，"
                         f"上界 {new_stop}，连续空洞 {consecutive_misses}/{max_misses}）"
+                        f"{_error_suffix()}"
                     )
                     on_progress(new_probed, est_total, detail)
 
         # ---- Phase 2: Reverse history backfill (sweep downward toward start_id) ----
-        if run_history:
+        if run_history and not aborted_by_errors:
             if history_start_cursor <= start_id:
                 current_cursor = start_id
                 history_done = True
@@ -560,21 +748,44 @@ def collect_incremental_source_list(
                     else max(start_id, history_start_cursor - hist_limit)
                 )
                 history_ids = list(range(history_start_cursor - 1, target_low - 1, -1))
-                hist_chunk_size = max(workers * 4, 16)
+                hist_chunk_size = max(workers * 4, 8)
                 total_steps = max(1, new_probed + len(history_ids))
+                consecutive_errors = 0
+                safe_cursor = history_start_cursor
 
                 for offset in range(0, len(history_ids), hist_chunk_size):
                     chunk_ids = history_ids[offset : offset + hist_chunk_size]
                     batch_payloads = []
-                    for _sid, payload in _fetch_chunk(chunk_ids, executor):
+                    had_error_in_chunk = False
+                    for sid, kind, payload, err_msg in _fetch_chunk(chunk_ids, executor):
                         history_probed += 1
-                        if payload is not None:
+                        if kind == "hit" and payload is not None:
+                            consecutive_errors = 0
                             history_hits += 1
                             history_items += max(0, count_source_items(payload))
                             batch_payloads.append(payload)
+                            if not had_error_in_chunk:
+                                safe_cursor = sid
+                        elif kind == "error":
+                            had_error_in_chunk = True
+                            history_errors += 1
+                            consecutive_errors += 1
+                            _record_error(err_msg)
+                        else:
+                            consecutive_errors = 0
+                            if not had_error_in_chunk:
+                                safe_cursor = sid
 
-                    current_cursor = chunk_ids[-1]
-                    if on_batch is not None:
+                    # Only advance cursor through the contiguous error-free prefix so failed
+                    # IDs are never silently skipped and will be retried on the next run.
+                    if not had_error_in_chunk:
+                        current_cursor = chunk_ids[-1]
+                    elif safe_cursor < history_start_cursor:
+                        current_cursor = safe_cursor
+
+                    if on_batch is not None and (
+                        batch_payloads or current_cursor != history_start_cursor
+                    ):
                         on_batch(batch_payloads, new_stop, current_cursor)
 
                     if on_progress is not None:
@@ -583,18 +794,38 @@ def collect_incremental_source_list(
                             if run_incremental
                             else ""
                         )
+                        cursor_display = (
+                            current_cursor if current_cursor is not None else history_start_cursor
+                        )
                         detail = (
                             f"{prefix}阶段 2 历史回刷：{history_probed}/{len(history_ids)}，"
-                            f"命中 {history_hits}（{history_items} 条，游标 {current_cursor} → {start_id}）"
+                            f"命中 {history_hits}（{history_items} 条，游标 {cursor_display} → {start_id}）"
+                            f"{_error_suffix()}"
                         )
                         on_progress(new_probed + history_probed, total_steps, detail)
 
-                history_done = current_cursor <= start_id
+                    if consecutive_errors >= err_limit:
+                        aborted_by_errors = True
+                        break
+
+                history_done = (
+                    not aborted_by_errors
+                    and current_cursor is not None
+                    and current_cursor <= start_id
+                )
         else:
             history_done = current_cursor is not None and current_cursor <= start_id
     finally:
         if executor is not None:
             executor.shutdown(wait=True)
+        if http_session is not None:
+            http_session.close()
+
+    if sample_errors:
+        logger.warning(
+            f"Incremental collect for {record.url} encountered {new_errors + history_errors} "
+            f"error(s): {sample_errors}"
+        )
 
     return IncrementalCollectResult(
         new_probed=new_probed,
@@ -607,6 +838,10 @@ def collect_incremental_source_list(
         new_stop=new_stop,
         new_cursor=current_cursor,
         history_done=history_done,
+        new_errors=new_errors,
+        history_errors=history_errors,
+        aborted_by_errors=aborted_by_errors,
+        sample_errors=tuple(sample_errors),
     )
 
 
@@ -1029,6 +1264,78 @@ def add_source_detail_url(
         status=status,
         database_url=database_url,
     )
+
+
+def add_source_detail_urls_batch(
+    urls: list[str],
+    source_type: str,
+    status: int = SOURCE_STATUS_PENDING,
+    database_url: str | None = None,
+) -> dict[str, int]:
+    """Ensure all URLs exist in ``source_detail_records`` in one DB transaction.
+
+    Replaces N sequential ``add_source_detail_url`` round-trips (which take ~80s for
+    800 new domains against a remote PostgreSQL RDS) with 1 batch lookup + 1 bulk insert.
+    """
+    if not source_type:
+        raise ValueError("source_type is required")
+    if not urls:
+        return {}
+
+    normalized_status = normalize_source_status(status)
+    md5_to_url: dict[str, str] = {}
+    url_to_md5: dict[str, str] = {}
+    for raw in urls:
+        if not raw:
+            continue
+        md5 = compute_url_md5(raw)
+        md5_to_url.setdefault(md5, raw)
+        url_to_md5[raw] = md5
+
+    if not md5_to_url:
+        return {}
+
+    init_source_db(database_url=database_url)
+    session_factory = _get_session_factory(database_url=database_url)
+
+    with session_factory() as session:
+        existing_md5_to_id: dict[str, int] = {}
+        all_md5s = list(md5_to_url.keys())
+        for start in range(0, len(all_md5s), 500):
+            chunk = all_md5s[start : start + 500]
+            rows = session.execute(
+                select(SourceDetailRecord.url_md5, SourceDetailRecord.id).where(
+                    SourceDetailRecord.source_type == source_type,
+                    SourceDetailRecord.url_md5.in_(chunk),
+                )
+            ).all()
+            for url_md5, url_id in rows:
+                existing_md5_to_id[str(url_md5)] = int(url_id)
+
+        missing = [(url, md5) for md5, url in md5_to_url.items() if md5 not in existing_md5_to_id]
+        if missing:
+            next_id = _next_source_detail_id(session)
+            now = utcnow()
+            new_rows: list[dict[str, Any]] = []
+            for offset, (url, md5) in enumerate(missing):
+                assigned_id = next_id + offset
+                existing_md5_to_id[md5] = assigned_id
+                new_rows.append(
+                    {
+                        "source_type": source_type,
+                        "url_md5": md5,
+                        "url": url,
+                        "id": assigned_id,
+                        "version": 0,
+                        "status": normalized_status,
+                        "created_at": now,
+                        "updated_at": now,
+                    }
+                )
+            _bulk_insert(session, SourceDetailRecord, new_rows)
+            session.commit()
+
+    return {url: existing_md5_to_id[md5] for url, md5 in url_to_md5.items()}
 
 
 def upsert_source_detail_record(

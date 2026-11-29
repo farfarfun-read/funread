@@ -18,7 +18,7 @@ from farlog import getLogger
 from ..engine import SourceSpec, load_source
 from ..engine.js import default_js_runtime
 from ..manage.download.core.store import LocalSourceStore
-from ..manage.source.storage import add_source_detail_url, load_source_detail_url_map
+from ..manage.source.storage import add_source_detail_urls_batch, load_source_detail_url_map
 from ..manage.utils import url_to_hostname
 from .merge import (
     compute_candidate_quality,
@@ -288,15 +288,15 @@ class SourceRegistry:
         if not grouped:
             return 0
 
-        identity_to_id: Dict[str, int] = {}
-        for identity in grouped:
-            url_id = url_map.get(identity)
-            if url_id is None:
-                url_id = add_source_detail_url(
-                    identity, self.source_type, database_url=self.database_url
-                ).id
-                url_map[identity] = url_id
-            identity_to_id[identity] = int(url_id)
+        missing_identities = [identity for identity in grouped if identity not in url_map]
+        if missing_identities:
+            created_map = add_source_detail_urls_batch(
+                missing_identities, self.source_type, database_url=self.database_url
+            )
+            url_map.update(created_map)
+        identity_to_id: Dict[str, int] = {
+            identity: int(url_map[identity]) for identity in grouped if identity in url_map
+        }
 
         # 读取已有生效规则，判断是否需要保护
         existing_prefs: Dict[int, ReaderSourcePref] = {}

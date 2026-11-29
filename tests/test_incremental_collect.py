@@ -219,3 +219,108 @@ def test_source_list_migration_adds_increment_cursor(tmp_path: Path) -> None:
         for c in inspect(create_engine(fresh_url, future=True)).get_columns("source_list_records")
     }
     assert "increment_cursor" in fresh_cols
+
+
+def test_transient_errors_retry_and_protect_cursor_from_skipping() -> None:
+    import requests
+
+    from funread.legado.manage.source.storage import _classify_fetch_error
+
+    # Verify error classification: rate-limit HTML vs genuine missing HTML
+    kind_missing, _, _ = _classify_fetch_error(
+        json.JSONDecodeError("x", "<html><p class='error'>数据不存在或已删除</p></html>", 0)
+    )
+    assert kind_missing == "missing"
+    kind_rate, retryable, _ = _classify_fetch_error(
+        json.JSONDecodeError("x", "<html>请求过于频繁，请稍后再试</html>", 0)
+    )
+    assert (kind_rate, retryable) == ("error", True)
+
+    # Simulate: id=9 succeeds, id=8 fails transiently once then succeeds on retry,
+    # id=7 always times out -> cursor MUST NOT skip past id=7!
+    attempts: dict[int, int] = {}
+
+    def _flaky_download(url: str, _timeout: int) -> Any:
+        sid = int(url.rsplit("/", 1)[-1].removesuffix(".json"))
+        attempts[sid] = attempts.get(sid, 0) + 1
+        if sid == 9:
+            return [{"sourceUrl": "https://r9.example"}]
+        if sid == 8:
+            if attempts[sid] == 1:
+                raise requests.Timeout("transient timeout")
+            return [{"sourceUrl": "https://r8.example"}]
+        if sid == 7:
+            raise requests.Timeout("persistent timeout")
+        return [{"sourceUrl": f"https://r{sid}.example"}]
+
+    record = SourceListRecord(
+        url="https://www.yckceo.com/yuedu/rsss/json/id/{id}.json",
+        source_type="rss",
+        increment_start=0,
+        increment_stop=10,
+        increment_cursor=None,
+    )
+    result = collect_incremental_source_list(
+        record,
+        mode="history_only",
+        history_limit=5,
+        max_workers=1,
+        max_retries=1,
+        retry_backoff_base=0.0,
+        request_interval=0.0,
+        max_consecutive_errors=5,
+        download_fn=_flaky_download,
+    )
+    # id=9 hit, id=8 retried & hit, id=7 failed -> safe_cursor stops at 8 (so next run retries 7!)
+    assert attempts[8] == 2
+    assert attempts[7] == 2
+    assert result.history_hits == 4  # 9, 8, 6, 5 all ingested (no wasted work)
+    assert result.history_errors == 1
+    assert result.new_cursor == 8  # will retry 7 on next run!
+    assert result.history_done is False
+    assert result.sample_errors
+
+
+def test_consecutive_errors_trip_circuit_breaker_without_advancing_cursor() -> None:
+    import requests
+
+    def _always_blocked(_url: str, _timeout: int) -> Any:
+        raise requests.ConnectionError("proxy blocked")
+
+    record = SourceListRecord(
+        url="https://www.yckceo.com/yuedu/rsss/json/id/{id}.json",
+        source_type="rss",
+        increment_start=0,
+        increment_stop=200,
+        increment_cursor=None,
+    )
+    result = collect_incremental_source_list(
+        record,
+        mode="history_only",
+        history_limit=200,
+        max_workers=1,
+        max_retries=0,
+        retry_backoff_base=0.0,
+        request_interval=0.0,
+        max_consecutive_errors=4,
+        download_fn=_always_blocked,
+    )
+    assert result.aborted_by_errors is True
+    assert result.history_errors >= 4
+    assert result.new_cursor is None  # did NOT advance cursor past failed IDs!
+    assert result.history_done is False
+
+
+def test_add_source_detail_urls_batch(tmp_path: Path) -> None:
+    from funread.legado.manage.source import add_source_detail_urls_batch
+
+    db_url = f"sqlite:///{tmp_path / 'batch.db'}"
+    first = add_source_detail_urls_batch(
+        ["a.example", "b.example", "a.example"], "book", database_url=db_url
+    )
+    assert set(first.keys()) == {"a.example", "b.example"}
+    assert first["a.example"] != first["b.example"]
+
+    second = add_source_detail_urls_batch(["b.example", "c.example"], "book", database_url=db_url)
+    assert second["b.example"] == first["b.example"]
+    assert second["c.example"] not in first.values()
