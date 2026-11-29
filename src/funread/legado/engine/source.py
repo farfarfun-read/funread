@@ -305,8 +305,7 @@ class SourceSpec:
             login_url=_as_text(normalized.get("loginUrl")),
             js_lib=_as_text(normalized.get("jsLib")),
             book_url_pattern=_as_text(
-                normalized.get("bookUrlPattern")
-                or groups.get("ruleBookInfo", {}).get("urlPattern")
+                normalized.get("bookUrlPattern") or groups.get("ruleBookInfo", {}).get("urlPattern")
             ),
             header=_parse_header(normalized.get("header")),
             search_url=_as_text(normalized.get("searchUrl")),

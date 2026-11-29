@@ -81,7 +81,9 @@ def test_search_direct_detail_redirect_fallback():
             },
         }
     )
-    detail_html = '<h1>诡秘之主</h1><span id="author">爱潜水的乌贼</span><p id="intro">蒸汽与机械</p>'
+    detail_html = (
+        '<h1>诡秘之主</h1><span id="author">爱潜水的乌贼</span><p id="intro">蒸汽与机械</p>'
+    )
     fetcher = StaticFetcher(
         {f"{BASE}/search?q=诡秘之主": Page(url=f"{BASE}/book/10086", text=detail_html)}
     )
@@ -441,5 +443,4 @@ def test_real_source_patterns_book_kind_xpath_outerhtml_htmlformatter_and_single
     ev = RuleEvaluator('<div class="w"><span>甲</span></div>', base_url=BASE)
     assert ev.template("prefix-{{@.w span@text}}") == "prefix-甲"
     runtime = default_js_runtime("quickjs")
-    assert runtime.eval('result.toArray().length', JsContext(result="a\nb\nc")) == 3
-
+    assert runtime.eval("result.toArray().length", JsContext(result="a\nb\nc")) == 3

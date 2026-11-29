@@ -161,7 +161,17 @@ def _worker_loop(conn) -> None:
                 break
             if job is None or job[0] == "shutdown":
                 break
-            _, script, values, book_json, chapter_json, bindings, memory_limit, stack_size, js_lib = job
+            (
+                _,
+                script,
+                values,
+                book_json,
+                chapter_json,
+                bindings,
+                memory_limit,
+                stack_size,
+                js_lib,
+            ) = job
             try:
                 ctx = quickjs.Context()
                 ctx.set_memory_limit(memory_limit)
@@ -360,7 +370,11 @@ class QuickJsRuntime:
 
         book_json = (
             json.dumps(
-                {k: v for k, v in context.book.items() if k != "variables" and isinstance(v, (str, int, float, bool))},
+                {
+                    k: v
+                    for k, v in context.book.items()
+                    if k != "variables" and isinstance(v, (str, int, float, bool))
+                },
                 ensure_ascii=False,
             )
             if isinstance(context.book, dict)
@@ -368,7 +382,11 @@ class QuickJsRuntime:
         )
         chapter_json = (
             json.dumps(
-                {k: v for k, v in context.chapter.items() if isinstance(v, (str, int, float, bool))},
+                {
+                    k: v
+                    for k, v in context.chapter.items()
+                    if isinstance(v, (str, int, float, bool))
+                },
                 ensure_ascii=False,
             )
             if isinstance(context.chapter, dict)

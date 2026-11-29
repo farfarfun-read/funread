@@ -583,9 +583,7 @@ class ReaderService:
         result = self._run(
             url_id,
             spec,
-            lambda engine: engine.content(
-                chapter, info=info, next_chapter_url=next_chapter_url
-            ),
+            lambda engine: engine.content(chapter, info=info, next_chapter_url=next_chapter_url),
         )
         if book_key:
             storage.save_cached_chapter(

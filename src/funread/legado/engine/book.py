@@ -442,7 +442,9 @@ class BookSourceEngine:
                 while next_url and next_url not in seen and pages_fetched < MAX_TOC_PAGES:
                     seen.add(next_url)
                     pages_fetched += 1
-                    page = self._fetch(next_url, base=self.source.base_url, variables=info.variables)
+                    page = self._fetch(
+                        next_url, base=self.source.base_url, variables=info.variables
+                    )
                     seen.add(page.url)
                     page_chapters, page_next = self._parse_toc_page(
                         page, rules, list_rule, info, get_next_urls=True
@@ -459,7 +461,9 @@ class BookSourceEngine:
                         continue
                     seen.add(extra_url)
                     pages_fetched += 1
-                    page = self._fetch(extra_url, base=self.source.base_url, variables=info.variables)
+                    page = self._fetch(
+                        extra_url, base=self.source.base_url, variables=info.variables
+                    )
                     seen.add(page.url)
                     page_chapters, _ = self._parse_toc_page(
                         page, rules, list_rule, info, get_next_urls=False
@@ -524,9 +528,7 @@ class BookSourceEngine:
         seen: set[str] = {first_url}
         first_page = self._fetch(first_url, base=self.source.base_url, variables=inherited)
         seen.add(first_page.url)
-        norm_next_chapter = (
-            join_url(first_page.url, next_chapter_url) if next_chapter_url else ""
-        )
+        norm_next_chapter = join_url(first_page.url, next_chapter_url) if next_chapter_url else ""
 
         first_scope = self._evaluator(
             first_page.text,
@@ -555,9 +557,7 @@ class BookSourceEngine:
 
         next_rule = (rules.get("nextContentUrl") or "").strip()
         next_urls = (
-            [u for u in first_scope.urls(next_rule) if u and u not in seen]
-            if next_rule
-            else []
+            [u for u in first_scope.urls(next_rule) if u and u not in seen] if next_rule else []
         )
         last_next = next_urls[0] if next_urls else ""
 
