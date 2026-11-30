@@ -113,6 +113,7 @@ def test_consolidate_site_builds_master_clears_deltas_and_eliminates_redundant(r
         **BASE_SITE,
         "bookSourceName": "🍅 起点中文 (发现)",
         "bookSourceUrl": "https://novel.demo.com",
+        "bookSourceType": "TEXT",
         "ruleReview": {},
         "ruleContent": {
             "content": "div.content@text",

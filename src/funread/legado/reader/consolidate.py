@@ -399,6 +399,36 @@ def _consolidate_name(ctx: _SiteWorkContext) -> FieldConsolidationReport:
     )
 
 
+_BOOK_SOURCE_TYPE_MAP: dict[str, int] = {
+    "": 0,
+    "0": 0,
+    "text": 0,
+    "1": 1,
+    "audio": 1,
+    "2": 2,
+    "image": 2,
+    "3": 3,
+    "file": 3,
+}
+
+
+def _normalize_book_source_type(value: Any) -> int | str:
+    if value is None or value == "":
+        return 0
+    if isinstance(value, bool):
+        return int(value)
+    if isinstance(value, int):
+        return value
+    text = str(value).strip()
+    mapped = _BOOK_SOURCE_TYPE_MAP.get(text.lower())
+    if mapped is not None:
+        return mapped
+    try:
+        return int(text)
+    except ValueError:
+        return text
+
+
 def _consolidate_metadata(ctx: _SiteWorkContext) -> FieldConsolidationReport:
     cleared = 0
     hoisted_keys: list[str] = []
@@ -411,9 +441,9 @@ def _consolidate_metadata(ctx: _SiteWorkContext) -> FieldConsolidationReport:
     if "enabled" not in ctx.master:
         ctx.master["enabled"] = True
 
-    # 2. bookSourceType（0 与缺省等价）
+    # 2. bookSourceType（0 / "TEXT" 与缺省等价）
     if ctx.source_type == "book":
-        types = {int(d.get("bookSourceType") or 0) for d in ctx.deltas}
+        types = {_normalize_book_source_type(d.get("bookSourceType")) for d in ctx.deltas}
         if len(types) == 1:
             t_val = next(iter(types))
             ctx.master["bookSourceType"] = t_val
