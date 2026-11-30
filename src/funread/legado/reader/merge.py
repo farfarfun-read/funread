@@ -30,6 +30,7 @@ from funread.base import config
 from ..engine import BookSourceEngine, RssSourceEngine, SourceSpec, load_source
 from ..manage.utils import url_to_hostname
 from ..net import RequestsFetcher
+from .storage import sanitize_json_value
 
 #: 非执行元数据字段：仅注释、排序、时间戳等不同不算实质规则差异。
 NON_SEMANTIC_FIELDS: frozenset[str] = frozenset(
@@ -132,14 +133,14 @@ def _normalize_url_identity(raw_url: str) -> str:
 
 def _clean_value(value: Any) -> Any:
     if isinstance(value, str):
-        return value.strip()
+        return sanitize_json_value(value).strip()
     if isinstance(value, dict):
         cleaned: dict[str, Any] = {}
         for key, item in value.items():
             norm = _clean_value(item)
             if norm is None or norm == "" or norm == {} or norm == []:
                 continue
-            cleaned[str(key)] = norm
+            cleaned[sanitize_json_value(str(key))] = norm
         return cleaned
     if isinstance(value, list):
         return [_clean_value(item) for item in value]
@@ -147,9 +148,11 @@ def _clean_value(value: Any) -> Any:
 
 
 def strip_storage_bloat(raw: dict[str, Any]) -> dict[str, Any]:
-    """清理落库前无需保留的超大注释字段，保持规则本身完整。"""
+    """清理落库前无需保留的超大注释字段，并剔除非法 NUL 字节与孤立代理项。"""
     return {
-        key: copy.deepcopy(value)
+        sanitize_json_value(key) if isinstance(key, str) else key: sanitize_json_value(
+            copy.deepcopy(value)
+        )
         for key, value in raw.items()
         if key not in ("bookSourceComment", "sourceComment")
     }

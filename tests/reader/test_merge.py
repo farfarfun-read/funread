@@ -23,8 +23,10 @@ from funread.legado.reader import (
     record_source_test,
     resolve_llm_merge_config,
     safe_merge_rules,
+    sanitize_json_value,
     set_source_manual_lock,
     storage,
+    strip_storage_bloat,
     summarize_merge_queue,
 )
 
@@ -425,3 +427,76 @@ def test_resolve_llm_merge_config_and_flag(monkeypatch):
         assert is_ai_merge_configured() is True
     finally:
         config.clear_overrides()
+
+
+def test_sanitize_json_value_and_storage_strip_nul_and_surrogates(db_url):
+    dirty = {
+        **BASE_BOOK,
+        "bookSourceName": "🍅读书阁子\x00",
+        "bookSourceComment": "大注释",
+        "ruleContent": {
+            "content": "id.content@text",
+            "replaceRegex": "##nt|\x00\x00狀|\\u0000|\ud800",
+        },
+        "extraList": ["ok", "bad\x00item", r"[\u0000-\u001f]"],
+    }
+
+    # 1. strip_storage_bloat 去掉注释、真实 \x00 与孤立代理项，但保留 Emoji 与字面量 \u0000 正则
+    cleaned = strip_storage_bloat(dirty)
+    assert "bookSourceComment" not in cleaned
+    assert cleaned["bookSourceName"] == "🍅读书阁子"
+    assert cleaned["ruleContent"]["replaceRegex"] == "##nt|狀|\\u0000|"
+    assert cleaned["extraList"] == ["ok", "baditem", r"[\u0000-\u001f]"]
+    assert "\x00" not in json.dumps(cleaned, ensure_ascii=False)
+    assert sanitize_json_value({"k\x00": "v\x00"}) == {"k": "v"}
+
+    # 2. L0 语义指纹忽略 NUL 脏字符，与干净版本产生同一指纹
+    assert compute_semantic_md5(dirty, "book") == compute_semantic_md5(cleaned, "book")
+
+    # 3. 存储层兜底：即使直接绕过 strip_storage_bloat 写入也会自动清洗
+    storage.init_reader_db(db_url)
+    storage.upsert_source_prefs(
+        [{"source_type": "book", "url_id": 9001, "name": "读书阁子\x00", "source_json": dirty}],
+        database_url=db_url,
+    )
+    stored_pref = storage.get_source_json("book", 9001, database_url=db_url)
+    assert stored_pref is not None
+    assert stored_pref["ruleContent"]["replaceRegex"] == "##nt|狀|\\u0000|"
+    prefs = storage.list_source_prefs("book", database_url=db_url)
+    assert prefs[0].name == "读书阁子"
+
+    storage.upsert_source_candidates(
+        [
+            {
+                "source_type": "book",
+                "url_id": 9001,
+                "semantic_md5": compute_semantic_md5(dirty, "book"),
+                "name": "读书阁子\x00",
+                "origin_label": "collect\x00:1",
+                "source_json": dirty,
+            }
+        ],
+        database_url=db_url,
+    )
+    cands = list_source_candidates("book", 9001, database_url=db_url)
+    assert len(cands) == 1
+    assert cands[0].name == "读书阁子"
+    assert cands[0].origin_label == "collect:1"
+    assert "\x00" not in json.dumps(cands[0].source_json, ensure_ascii=False)
+
+    pref_after, cand_after = promote_source_rules(
+        "book",
+        9001,
+        dirty,
+        name="读书阁子\x00",
+        is_complete=True,
+        needs_js=False,
+        has_explore=False,
+        quality_score=80,
+        semantic_md5=compute_semantic_md5(dirty, "book"),
+        origin_label="manual\x00",
+        database_url=db_url,
+    )
+    assert "\x00" not in json.dumps(pref_after.source_json, ensure_ascii=False)
+    assert "\x00" not in json.dumps(cand_after.source_json, ensure_ascii=False)
+    assert pref_after.name == "读书阁子"

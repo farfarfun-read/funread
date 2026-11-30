@@ -24,6 +24,7 @@ funauth 要求 **SQLAlchemy async + Python 3.12**，而本包的下限是 3.11�
 """
 
 import hashlib
+import re
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
@@ -54,6 +55,34 @@ logger = getLogger("funread")
 
 #: 还没有任何注册账号时使用的隐式身份。见模块 docstring。
 LOCAL_USER_ID = 0
+
+#: PostgreSQL jsonb/text 及部分客户端解析器会拒绝 NUL 字节与孤立 UTF-16 代理项。
+_INVALID_JSON_TEXT_RE = re.compile(r"[\x00\ud800-\udfff]")
+
+
+def sanitize_json_value(value: Any) -> Any:
+    """递归移除字符串 / JSON 结构中非法的 NUL 字节 (`\\x00`) 与孤立 UTF-16 代理项。
+
+    保留合法字面量（如正则中的 6 字符 `\\\\u0000`）与正常 4 字节 Emoji。
+    """
+    if isinstance(value, str):
+        return (
+            _INVALID_JSON_TEXT_RE.sub("", value)
+            if _INVALID_JSON_TEXT_RE.search(value)
+            else value
+        )
+    if isinstance(value, dict):
+        return {
+            (
+                _INVALID_JSON_TEXT_RE.sub("", k)
+                if isinstance(k, str) and _INVALID_JSON_TEXT_RE.search(k)
+                else k
+            ): sanitize_json_value(v)
+            for k, v in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [sanitize_json_value(item) for item in value]
+    return value
 
 
 class ReaderBase(DeclarativeBase):
@@ -544,6 +573,10 @@ def upsert_source_prefs(
                     continue
                 if field == "enabled" and row.enabled_override is not None:
                     continue
+                if field == "source_json" and value is not None:
+                    value = sanitize_json_value(value)
+                elif isinstance(value, str):
+                    value = sanitize_json_value(value)
                 if hasattr(row, field):
                     setattr(row, field, value)
         session.commit()
@@ -1594,15 +1627,15 @@ def upsert_source_candidates(
                 if payload.get("status") == "promoted" and row.status != "promoted":
                     row.status = "promoted"
                 if payload.get("origin_label") and not row.origin_label:
-                    row.origin_label = str(payload["origin_label"])[:255]
+                    row.origin_label = sanitize_json_value(str(payload["origin_label"]))[:255]
                 continue
             row = ReaderSourceCandidate(
                 source_type=key[0],
                 url_id=key[1],
                 semantic_md5=key[2],
-                name=str(payload.get("name") or "")[:255],
-                origin_label=str(payload.get("origin_label") or "")[:255],
-                source_json=payload["source_json"],
+                name=sanitize_json_value(str(payload.get("name") or ""))[:255],
+                origin_label=sanitize_json_value(str(payload.get("origin_label") or ""))[:255],
+                source_json=sanitize_json_value(payload["source_json"]),
                 is_complete=bool(payload.get("is_complete", False)),
                 needs_js=bool(payload.get("needs_js", False)),
                 has_explore=bool(payload.get("has_explore", False)),
@@ -1734,6 +1767,9 @@ def promote_source_rules(
     database_url: Optional[str] = None,
 ) -> tuple[ReaderSourcePref, ReaderSourceCandidate]:
     """将指定规则晋升为 `reader_source_prefs` 的当前生效版本，并保留历史候选以便回滚。"""
+    rules = sanitize_json_value(rules)
+    name = sanitize_json_value(name or "")
+    origin_label = sanitize_json_value(origin_label or "manual")
     session_factory = get_session_factory(database_url)
     with session_factory() as session:
         pref = session.get(ReaderSourcePref, (source_type, int(url_id)))
@@ -1755,9 +1791,9 @@ def promote_source_rules(
                         source_type=source_type,
                         url_id=int(url_id),
                         semantic_md5=previous_md5,
-                        name=(pref.name or "")[:255],
+                        name=sanitize_json_value(pref.name or "")[:255],
                         origin_label="snapshot:previous",
-                        source_json=pref.source_json,
+                        source_json=sanitize_json_value(pref.source_json),
                         is_complete=bool(pref.is_complete),
                         needs_js=bool(pref.needs_js),
                         has_explore=bool(pref.has_explore),
@@ -2005,6 +2041,7 @@ __all__ = [
     "record_subscription_fetch",
     "remove_shelf_book",
     "remove_subscription",
+    "sanitize_json_value",
     "save_cached_chapter",
     "save_progress",
     "set_article_state",
