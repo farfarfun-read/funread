@@ -178,3 +178,64 @@ def test_yckceo_index_discovery_failure_aborts_cleanly_preserving_cursor() -> No
     assert res.new_cursor == 150
     assert res.sample_errors
     assert "列表页获取失败" in res.sample_errors[0]
+
+
+def test_shared_host_pacer_throttles_four_concurrent_yckceo_sources_together() -> None:
+    import threading
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    from funread.legado.manage.source import get_host_pacer, reset_host_pacers
+
+    reset_host_pacers()
+    try:
+        p1 = get_host_pacer("https://www.yckceo.com/yuedu/rsss/json/id/1.json", 0.04)
+        p2 = get_host_pacer("https://yckceo.com/yuedu/shuyuan/json/id/2.json", 0.04)
+        assert p1 is p2
+
+        timestamps: list[float] = []
+        ts_lock = threading.Lock()
+
+        def _timed_download(url: str, _timeout: int) -> Any:
+            with ts_lock:
+                timestamps.append(time.monotonic())
+            return [{"sourceUrl": url, "sourceName": "S"}]
+
+        def _run_one(kind: str):
+            rec = SourceListRecord(
+                url=f"https://www.yckceo.com/yuedu/{kind}/json/id/{{id}}.json",
+                source_type="rss" if kind.startswith("rss") else "book",
+                increment_start=0,
+                increment_stop=10,
+                increment_cursor=None,
+            )
+            page = YckceoIndexPage(page=1, ids=(3, 2, 1), total_count=3, total_pages=1)
+            return collect_incremental_source_list(
+                rec,
+                mode="history_only",
+                history_limit=3,
+                max_workers=1,
+                max_retries=0,
+                retry_backoff_base=0.0,
+                request_interval=0.04,
+                download_fn=_timed_download,
+                index_fetch_fn=lambda _p: page,
+            )
+
+        t0 = time.monotonic()
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            results = list(ex.map(_run_one, ("shuyuan", "shuyuans", "rss", "rsss")))
+        elapsed = time.monotonic() - t0
+
+        # 4 sources * 3 IDs = 12 total requests sharing ONE 0.04s host pacer -> >= 11 * 0.04s
+        assert all(r.history_hits == 3 for r in results)
+        assert len(timestamps) == 12
+        assert elapsed >= 11 * 0.04 * 0.85
+
+        # Verify penalize() pauses all threads on the same host
+        p1.penalize(0.12)
+        t_before = time.monotonic()
+        p2.wait()
+        assert time.monotonic() - t_before >= 0.09
+    finally:
+        reset_host_pacers()

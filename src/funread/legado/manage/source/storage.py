@@ -38,10 +38,10 @@ from .yckceo import (
     YCKCEO_DEFAULT_INTERVAL,
     YCKCEO_DEFAULT_RETRIES,
     YCKCEO_DEFAULT_WORKERS,
-    HostPacer,
     YckceoIndexPage,
     discover_yckceo_plan,
     fetch_yckceo_index_page,
+    get_host_pacer,
     parse_yckceo_template,
 )
 
@@ -606,7 +606,9 @@ def collect_incremental_source_list(
     )
     err_limit = max(1, int(max_consecutive_errors))
     pacing = max(0.0, float(default_interval if request_interval is None else request_interval))
-    pacer = HostPacer(pacing)
+    # Share one process-wide pacer per host so concurrent collection of multiple
+    # sources on the same site (e.g. all 4 yckceo.com templates) stays under 1 req/s total.
+    pacer = get_host_pacer(record.url, pacing)
 
     original_stop = int(stop)
     start_id = int(start)
@@ -649,8 +651,12 @@ def collect_incremental_source_list(
                 kind, retryable, summary = _classify_fetch_error(exc)
                 if kind == "error" and retryable and attempt < retries:
                     attempt += 1
-                    if backoff_base > 0:
-                        time.sleep(backoff_base * (2 ** (attempt - 1)))
+                    cooldown = backoff_base * (2 ** (attempt - 1))
+                    if cooldown > 0:
+                        if pacer.min_interval > 0:
+                            pacer.penalize(cooldown)
+                        else:
+                            time.sleep(cooldown)
                     continue
                 return sid, kind, None, summary
             if _is_valid_source_payload(payload):

@@ -23,6 +23,7 @@ import threading
 import time
 from dataclasses import dataclass
 from typing import Any, Callable
+from urllib.parse import urlsplit
 
 import requests
 
@@ -82,26 +83,87 @@ class YckceoDiscoveryPlan:
 
 
 class HostPacer:
-    """Thread-safe minimum-interval rate pacer for polite crawling."""
+    """Thread-safe minimum-interval rate pacer shared across all workers on one host."""
 
     def __init__(self, min_interval: float) -> None:
         self._interval = max(0.0, float(min_interval))
         self._lock = threading.Lock()
         self._next_allowed = 0.0
 
+    @property
+    def min_interval(self) -> float:
+        return self._interval
+
+    def ensure_min_interval(self, min_interval: float) -> None:
+        val = max(0.0, float(min_interval))
+        with self._lock:
+            if val > self._interval:
+                self._interval = val
+
     def wait(self) -> None:
         if self._interval <= 0:
             return
-        with self._lock:
-            now = time.monotonic()
-            if now < self._next_allowed:
+        while True:
+            with self._lock:
+                now = time.monotonic()
+                if now >= self._next_allowed:
+                    self._next_allowed = now + self._interval
+                    return
+                # Reserve or wait until the cooldown/slot expires.
                 sleep_for = self._next_allowed - now
-                self._next_allowed += self._interval
-            else:
-                sleep_for = 0.0
-                self._next_allowed = now + self._interval
-        if sleep_for > 0:
-            time.sleep(sleep_for)
+            if sleep_for > 0:
+                time.sleep(sleep_for)
+
+    def penalize(self, cooldown_seconds: float) -> None:
+        """Push back the shared schedule for ALL workers on this host after a reset/429."""
+        if cooldown_seconds <= 0:
+            return
+        with self._lock:
+            target = time.monotonic() + float(cooldown_seconds)
+            if target > self._next_allowed:
+                self._next_allowed = target
+
+
+_HOST_PACERS: dict[str, HostPacer] = {}
+_HOST_PACERS_LOCK = threading.Lock()
+
+
+def normalize_pacer_host(url_or_host: str) -> str:
+    """Extract a normalized host key (stripping leading ``www.``) for shared rate limiting."""
+    raw = (url_or_host or "").strip()
+    if "://" in raw:
+        host = (urlsplit(raw).hostname or "").strip().lower().rstrip(".")
+    else:
+        host = raw.lower().rstrip(".")
+    if host.startswith("www."):
+        host = host[4:]
+    return host
+
+
+def get_host_pacer(url_or_host: str, min_interval: float) -> HostPacer:
+    """Return the process-wide shared :class:`HostPacer` for ``url_or_host``.
+
+    When ``min_interval <= 0`` (e.g. unit tests), returns a private no-op pacer so
+    tests never mutate global state.
+    """
+    interval = max(0.0, float(min_interval))
+    host = normalize_pacer_host(url_or_host)
+    if interval <= 0 or not host:
+        return HostPacer(0.0)
+    with _HOST_PACERS_LOCK:
+        pacer = _HOST_PACERS.get(host)
+        if pacer is None:
+            pacer = HostPacer(interval)
+            _HOST_PACERS[host] = pacer
+        else:
+            pacer.ensure_min_interval(interval)
+        return pacer
+
+
+def reset_host_pacers() -> None:
+    """Clear all process-wide host pacers (for tests)."""
+    with _HOST_PACERS_LOCK:
+        _HOST_PACERS.clear()
 
 
 def parse_yckceo_template(url: str) -> YckceoTemplate | None:
@@ -174,8 +236,12 @@ def fetch_yckceo_index_page(
             )
             if retryable and attempt < max_retries:
                 attempt += 1
-                if backoff_base > 0:
-                    time.sleep(backoff_base * (2 ** (attempt - 1)))
+                cooldown = backoff_base * (2 ** (attempt - 1))
+                if cooldown > 0:
+                    if pacer is not None and pacer.min_interval > 0:
+                        pacer.penalize(cooldown)
+                    else:
+                        time.sleep(cooldown)
                 continue
             raise
 
