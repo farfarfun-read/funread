@@ -15,7 +15,9 @@ from funread.legado.reader import (
     list_source_candidates,
     materialize_candidate_rules,
     merge_explore_to_json_array,
+    normalize_book_url_pattern,
     normalize_header_json,
+    normalize_legado_selector,
     normalize_search_url,
     parse_explore_to_entries,
     storage,
@@ -285,3 +287,178 @@ def test_round2_deep_consolidators_search_url_header_explore_and_metadata(regist
     # 两条副源因为全部字段被主源吸收，直接收敛成唯一 1 条 promoted 代表！
     assert res.after_candidates == 1
     assert res.eliminated_count == 1
+
+
+def test_round3_unquoted_js_selector_shorthand_book_url_pattern_and_search_extras(registry, db_url):
+    # 1. 无引号 JS 对象键名（晋江等常见格式）可被安全解析为标准条目
+    unquoted_js = (
+        "[{title:'完结',url:'/finish/{{page}}',style:{layout_flexGrow:1}},"
+        "{title:'连载',url:'/serial/{{page}}'}]"
+    )
+    entries, kind = parse_explore_to_entries(unquoted_js)
+    assert kind == "js_array"
+    assert entries is not None and len(entries) == 2
+    assert entries[0]["title"] == "完结"
+    assert entries[0]["style"] == {"layout_flexGrow": 1}
+
+    # 2. Legado 选择器等价简写规范化
+    assert normalize_legado_selector("tag.a.1@href") == "a.1@href"
+    assert normalize_legado_selector("class.line@tag.a@text") == ".line@a@text"
+    assert normalize_legado_selector("id.nr1@textNodes") == "#nr1@textNodes"
+    # 多类名含空格不得误改；JS / XPath / JSONPath / @css: / ## 后正则保持原样
+    assert normalize_legado_selector("class.foo bar@text") == "class.foo bar@text"
+    assert normalize_legado_selector("@js: result.replace('tag.a', 'x')") == (
+        "@js: result.replace('tag.a', 'x')"
+    )
+    assert normalize_legado_selector("$.data.tag.list") == "$.data.tag.list"
+    assert normalize_legado_selector("id.nr1@html##tag\\.ad") == "#nr1@html##tag\\.ad"
+
+    # 3. bookUrlPattern 归一（同源域名剥离、协议统一、尾斜杠归一）
+    base = "https://www.demo.com"
+    assert (
+        normalize_book_url_pattern(r"https://www\.demo\.com/book/\d+/", base_url=base)
+        == r"/book/\d+"
+    )
+    assert normalize_book_url_pattern(r"http://www.demo.com/book/\d+/?", base_url=base) == (
+        r"/book/\d+"
+    )
+    assert normalize_book_url_pattern(r"/book/\d+", base_url=base) == r"/book/\d+"
+
+    # 4. searchUrl: gb2312/gbk -> gb18030 + 静态查询参数排序归一
+    s1 = normalize_search_url(
+        '/s.php?b=2&a={{key}},{"charset":"gb2312","method":"POST"}',
+        base_url=base,
+    )
+    s2 = normalize_search_url(
+        'https://www.demo.com/s.php?a={{key}}&b=2,{"charset":"GBK","method":"post"}',
+        base_url=base,
+    )
+    assert s1 == s2 == '/s.php?a={{key}}&b=2,{"charset":"gb18030","method":"post"}'
+
+    # 5. 端到端书源 Round-3 收敛：
+    #    无引号 JS explore + 选择器简写 + 同基底正文 ##广告并集 + bookUrlPattern + gbk/gb2312
+    c1 = {
+        **BASE_SITE,
+        "bookUrlPattern": r"https://novel\.demo\.com/book/\d+/",
+        "searchUrl": '/search?page={{page}}&q={{key}},{"charset":"gbk","method":"post"}',
+        "exploreUrl": "[{title:'玄幻',url:'/sort/1',style:{layout_flexGrow:1}}]",
+        "ruleExplore": {
+            "bookList": "class.exp-item",
+            "name": "tag.a@text",
+            "bookUrl": "tag.a@href",
+        },
+        "ruleSearch": {
+            "bookList": "class.book-item",
+            "name": "tag.h3@text",
+            "author": "class.author@text",
+            "bookUrl": "tag.a@href",
+        },
+        "ruleToc": {
+            "chapterList": "class.chapters@tag.li",
+            "chapterName": "tag.a@text##【新】",
+            "chapterUrl": "tag.a@href",
+        },
+        "ruleContent": {
+            "content": "id.nr1@html##广告A",
+        },
+    }
+    c2 = {
+        **BASE_SITE,
+        "bookUrlPattern": r"/book/\d+",
+        "searchUrl": 'http://novel.demo.com/search?q={{key}}&page={{page}},{"charset":"gb2312","method":"POST"}',
+        "exploreUrl": "都市::/sort/2",
+        "ruleExplore": {
+            "bookList": ".exp-item",
+            "name": "a@text",
+            "bookUrl": "a@href",
+        },
+        "ruleSearch": {
+            "bookList": ".book-item",
+            "name": "h3@text",
+            "author": ".author@text",
+            "bookUrl": "a@href",
+        },
+        "ruleToc": {
+            "chapterList": ".chapters@li",
+            "chapterName": "a@text##（求票）",
+            "chapterUrl": "a@href",
+        },
+        "ruleContent": {
+            "content": "#nr1@html##广告B",
+        },
+    }
+    assert registry.ingest([[c1, c2]], origin_label="collect:r3") == 1
+    uid = storage.list_source_prefs("book", database_url=db_url)[0].url_id
+
+    res = consolidate_site_candidates("book", uid, dry_run=False, database_url=db_url)
+    master = get_source_master("book", uid, database_url=db_url)
+    assert master is not None
+    assert master.master_json["ruleContent"]["content"] == "#nr1@html##广告A|广告B"
+    assert master.master_json["ruleToc"]["chapterName"] == "a@text##【新】|（求票）"
+    assert len(json.loads(master.master_json["exploreUrl"])) == 2
+    assert res.after_candidates == 1
+    assert res.eliminated_count == 1
+
+
+def test_round3_url_field_deletion_regex_not_merged_and_rss_defaults_consolidate(tmp_path, db_url):
+    # A) URL 类子字段（如 bookUrl）带不同 ## 路径改写正则不得错误合并，应保留为 2 条冲突副源
+    book_reg = SourceRegistry(
+        cache_root=str(tmp_path / "hubs-book"), source_type="book", database_url=db_url
+    )
+    b1 = {
+        **BASE_SITE,
+        "ruleSearch": {**BASE_SITE["ruleSearch"], "bookUrl": "a@href"},
+    }
+    b2 = {
+        **BASE_SITE,
+        "ruleSearch": {**BASE_SITE["ruleSearch"], "bookUrl": "a@href##/m/"},
+    }
+    assert book_reg.ingest([[b1, b2]], origin_label="collect:r3-url") == 1
+    b_uid = storage.list_source_prefs("book", database_url=db_url)[0].url_id
+    b_res = consolidate_site_candidates("book", b_uid, dry_run=False, database_url=db_url)
+    assert b_res.after_candidates == 2
+
+    # B) RSS 源：默认值字段（type=0, showWebLog=False, cacheFirst=False, preload=False, enableJs=True...）、
+    #    sourceIcon 差异与顶层选择器简写应完全归一并收敛为 1 条
+    rss_reg = SourceRegistry(
+        cache_root=str(tmp_path / "hubs-rss"), source_type="rss", database_url=db_url
+    )
+    r1 = {
+        "sourceName": "✨ 少数派 [精选]",
+        "sourceUrl": "https://sspai.demo.com/",
+        "sourceIcon": "https://sspai.demo.com/icon-v1.png",
+        "type": 0,
+        "showWebLog": False,
+        "cacheFirst": False,
+        "preload": False,
+        "enableJs": True,
+        "loadWithBaseUrl": True,
+        "articleStyle": 0,
+        "ruleArticles": "class.article-item",
+        "ruleTitle": "tag.h2@text",
+        "ruleLink": "tag.a@href",
+        "ruleContent": "id.main@html",
+    }
+    r2 = {
+        "sourceName": "少数派 by.作者",
+        "sourceUrl": "https://sspai.demo.com/",
+        "sourceIcon": "https://sspai.demo.com/icon-v2.png",
+        "ruleArticles": ".article-item",
+        "ruleTitle": "h2@text",
+        "ruleLink": "a@href",
+        "ruleContent": "#main@html",
+    }
+    assert rss_reg.ingest([[r1, r2]], origin_label="collect:r3-rss") == 1
+    r_uid = storage.list_source_prefs("rss", database_url=db_url)[0].url_id
+    r_res = consolidate_site_candidates("rss", r_uid, dry_run=False, database_url=db_url)
+    r_master = get_source_master("rss", r_uid, database_url=db_url)
+    assert r_master is not None
+    assert r_master.master_json["sourceName"] == "少数派"
+    assert r_master.master_json["ruleArticles"] == ".article-item"
+    assert r_master.master_json["ruleContent"] == "#main@html"
+    assert r_master.master_json["sourceIcon"] in (
+        "https://sspai.demo.com/icon-v1.png",
+        "https://sspai.demo.com/icon-v2.png",
+    )
+    assert r_res.after_candidates == 1
+    assert r_res.eliminated_count == 1

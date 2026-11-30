@@ -72,6 +72,64 @@ _CANONICAL_HEADER_NAMES: dict[str, str] = {
 
 _SEARCH_URL_OPT_SPLIT_RE = re.compile(r",\s*\{")
 _TRAILING_COMMA_RE = re.compile(r"""('(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*")|,\s*([}\]])""")
+# 为无引号 JS 对象键补双引号（仅在引号外部匹配 `{title:` / `,url:` / `,style:`）
+_UNQUOTED_JS_KEY_RE = re.compile(
+    r"""('(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*")|([{,]\s*)([A-Za-z_][A-Za-z0-9_]*)\s*:"""
+)
+
+# Legado Default 规则里的等价简写（tag.x -> x, class.x -> .x, id.x -> #x）
+_SELECTOR_TAG_RE = re.compile(r"(?:^|(?<=[@&|%!\s]))tag\.([A-Za-z][A-Za-z0-9_-]*)")
+# 仅转换单个 class token（后面紧跟 `.`/`@`/`&`/`|`/`%`/`!`/结尾，避免误伤含空格的多类名 `class.foo bar`）
+_SELECTOR_CLASS_RE = re.compile(
+    r"(?:^|(?<=[@&|%!\s]))class\.([A-Za-z_-][A-Za-z0-9_-]*)(?=$|[.@&|%])"
+)
+_SELECTOR_ID_RE = re.compile(r"(?:^|(?<=[@&|%!\s]))id\.([A-Za-z_-][A-Za-z0-9_-]*)(?=$|[.@&|%])")
+
+# 不做选择器简写改写的特殊子字段（原生正则/JS/模板脚本）
+_NON_SELECTOR_SUBFIELDS: frozenset[str] = frozenset(
+    {"replaceRegex", "sourceRegex", "webJs", "init", "checkKeyWord"}
+)
+
+# 仅对纯文本展示/正文类子字段执行同基底 `##去广告正则` 并集，避免误合并 URL 改写型 `##`
+_TEXT_CLEANUP_SUBFIELDS: frozenset[str] = frozenset(
+    {
+        "content",
+        "chapterName",
+        "name",
+        "author",
+        "intro",
+        "kind",
+        "lastChapter",
+        "wordCount",
+        "updateTime",
+        "title",
+    }
+)
+
+# RSS 顶层选择器字段（可安全做 tag./class./id. 等价简写归一）
+_RSS_SELECTOR_TOP_FIELDS: frozenset[str] = frozenset(
+    {
+        "ruleArticles",
+        "ruleNextPage",
+        "ruleTitle",
+        "ruleLink",
+        "ruleDescription",
+        "ruleImage",
+        "rulePubDate",
+        "ruleContent",
+    }
+)
+
+# RSS 源默认布尔/数值字段（缺省与默认值语义完全等价）
+_RSS_DEFAULT_FIELDS: dict[str, Any] = {
+    "type": 0,
+    "showWebLog": False,
+    "cacheFirst": False,
+    "preload": False,
+    "enableJs": True,
+    "loadWithBaseUrl": True,
+    "articleStyle": 0,
+}
 
 # 装饰性 Emoji、象形符号、圈数字、箭头、零宽连接符等
 _EMOJI_DECOR_RE = re.compile(
@@ -184,8 +242,16 @@ def _strip_trailing_commas(text: str) -> str:
     )
 
 
+def _quote_unquoted_js_keys(text: str) -> str:
+    """将无引号 JS 对象键名（如 `{title:'分类',url:'/a'}`）补双引号以便 JSON / literal 解析。"""
+    return _UNQUOTED_JS_KEY_RE.sub(
+        lambda m: m.group(1) if m.group(1) is not None else f'{m.group(2)}"{m.group(3)}":',
+        text,
+    )
+
+
 def _parse_lenient_json(text: str) -> tuple[Any, str]:
-    """宽松解析 JSON（支持标准 JSON、尾随逗号、单引号 JS 字面量）。"""
+    """宽松解析 JSON（支持标准 JSON、尾随逗号、无引号 JS 对象键与单引号字面量）。"""
     stripped = (text or "").strip()
     if not stripped:
         return None, "empty"
@@ -198,18 +264,129 @@ def _parse_lenient_json(text: str) -> tuple[Any, str]:
         return json.loads(no_trailing), "json"
     except json.JSONDecodeError:
         pass
+    quoted_keys = _quote_unquoted_js_keys(no_trailing)
+    try:
+        return json.loads(quoted_keys), "json"
+    except json.JSONDecodeError:
+        pass
+    if len(quoted_keys) > 512_000:
+        return None, "unknown"
     py_like = _JS_LITERAL_TOKEN_RE.sub(
         lambda m: (
             m.group(1)
             if m.group(1) is not None
             else {"true": "True", "false": "False", "null": "None"}[m.group(2)]
         ),
-        no_trailing,
+        quoted_keys,
     )
     try:
         return ast.literal_eval(py_like), "js_literal"
     except (SyntaxError, ValueError):
         return None, "unknown"
+
+
+def normalize_legado_selector(raw: str) -> str:
+    """将 Legado Default 规则里的等价简写规范化（`tag.a`→`a`、`class.x`→`.x`、`id.x`→`#x`）。
+
+    遇到 `@js:` / `<js>` / `{{` / `@css:` / `$.` / `//` 或 `##` 后的正则部分原样保留，绝不误改。
+    """
+    text = (raw or "").strip()
+    if not text:
+        return ""
+    lower = text.lower()
+    if (
+        lower.startswith(("@js:", "<js>", "@css:", "@xpath:", "@json:", "$.", "$[", "//", "/"))
+        or "<js>" in lower
+        or "@js:" in lower
+        or "{{" in text
+    ):
+        return text
+
+    sel_part, sep, regex_part = text.partition("##")
+    norm_sel = sel_part.strip()
+    norm_sel = _SELECTOR_TAG_RE.sub(r"\1", norm_sel)
+    norm_sel = _SELECTOR_CLASS_RE.sub(r".\1", norm_sel)
+    norm_sel = _SELECTOR_ID_RE.sub(r"#\1", norm_sel)
+    return f"{norm_sel}##{regex_part}" if sep else norm_sel
+
+
+def _merge_same_base_deletion_selectors(values: list[str]) -> Optional[str]:
+    """若所有选择器在 `##` 之前完全一致，且后缀均为纯删除型 `##pattern`，则并集去重合并。
+
+    例如 `id.nr1@html` + `id.nr1@html##广告1` + `id.nr1@html##广告2` -> `#nr1@html##广告1|广告2`。
+    含替换文本（第二处 `##`）、JS 或非法正则时返回 `None`，绝不破坏原规则。
+    """
+    if len(values) < 2:
+        return None
+    bases: set[str] = set()
+    clauses: list[str] = []
+    seen_clauses: set[str] = set()
+
+    for raw in values:
+        low = raw.lower()
+        if "<js>" in low or "@js:" in low or "{{" in raw:
+            return None
+        base, sep, rest = raw.partition("##")
+        base_s = base.strip()
+        if not base_s:
+            return None
+        bases.add(base_s)
+        if len(bases) > 1:
+            return None
+        if not sep:
+            continue
+        # 含第二处 `##` 说明带替换文本（如 `##a##b` 或 `##$##,{'webView':true}`），不合并
+        if "##" in rest:
+            return None
+        pat = rest.strip()
+        if not pat:
+            continue
+        if pat not in seen_clauses:
+            seen_clauses.add(pat)
+            clauses.append(pat)
+
+    if len(bases) != 1 or not clauses:
+        return None
+    combined_pat = clauses[0] if len(clauses) == 1 else "|".join(clauses)
+    try:
+        re.compile(combined_pat)
+    except re.error:
+        return None
+    return f"{next(iter(bases))}##{combined_pat}"
+
+
+def normalize_book_url_pattern(raw: str, *, base_url: str = "") -> str:
+    """规范化 `bookUrlPattern`：剥离同源协议域名差异、统一 `https?://` 与尾斜杠。"""
+    text = (raw or "").strip()
+    if not text:
+        return ""
+    text = _strip_default_port(text)
+    base_clean = _normalize_url_clean(base_url) if base_url else ""
+    base_schemeless = re.sub(r"^https?://", "", base_clean, flags=re.I).rstrip("/")
+    # 把 `http://host/...` / `https://host/...` / `https?://host/...` 与相对路径统一对比
+    body = re.sub(r"^https?\??://", "", text, flags=re.I)
+    # 去掉转义域名里的 `\.` 仅用于前缀匹配
+    body_unesc = body.replace(r"\.", ".")
+    if base_schemeless and body_unesc.lower().startswith(base_schemeless.lower()):
+        # 找到原 body 对应长度（考虑 `\.`）
+        consumed = 0
+        matched = 0
+        while consumed < len(body) and matched < len(base_schemeless):
+            if body[consumed : consumed + 2] == r"\.":
+                consumed += 2
+                matched += 1
+            else:
+                consumed += 1
+                matched += 1
+        rel = body[consumed:]
+        if not rel or rel.startswith("/"):
+            text = rel or "/"
+    elif re.match(r"^https?://", text, flags=re.I):
+        text = re.sub(r"^https?://", "https?://", text, flags=re.I)
+    # 去掉末尾多余 `/?` 或 `/` 差异（保留根 `/`）
+    if len(text) > 1:
+        text = re.sub(r"/\??$", "", text)
+    return text
 
 
 def _strip_default_port(url: str) -> str:
@@ -259,10 +436,17 @@ def normalize_search_url(raw: str, *, base_url: str = "") -> str:
         ):
             head = f"/{head}"
 
+    # 1.5) 对静态 Query 参数按参数名排序归一（如 `?b=2&a=1` 与 `?a=1&b=2` 等价）
+    if "?" in head and "<js>" not in head.lower() and "@js:" not in head.lower():
+        path_part, _, qs_part = head.partition("?")
+        if qs_part and "&" in qs_part:
+            params = [p for p in qs_part.split("&") if p]
+            head = f"{path_part}?{'&'.join(sorted(params))}"
+
     if not tail:
         return head
 
-    # 2) 规范化尾部 JSON 选项（键排序、去默认 GET / utf-8、支持单引号与尾逗号）
+    # 2) 规范化尾部 JSON 选项（键排序、去默认 GET / utf-8、gb2312/gbk 统一 gb18030）
     parsed, _ = _parse_lenient_json(tail)
     if not isinstance(parsed, dict):
         return f"{head},{tail}"
@@ -278,6 +462,8 @@ def normalize_search_url(raw: str, *, base_url: str = "") -> str:
             if ks.lower() in ("method", "charset"):
                 vs = vs.lower()
                 ks = ks.lower()
+                if ks == "charset" and vs in ("gb2312", "gbk", "gb18030"):
+                    vs = "gb18030"
             opt_clean[ks] = vs
         else:
             opt_clean[ks] = v
@@ -683,6 +869,74 @@ def _consolidate_metadata(ctx: _SiteWorkContext) -> FieldConsolidationReport:
                         ctx.deltas[idx].pop("ruleSearch", None)
                 cleared += 1
 
+    # 6. bookUrlPattern 归一（剥离同源前缀/统一协议与尾斜杠）
+    if ctx.source_type == "book":
+        bup_vals: list[tuple[int, str, str]] = []
+        base_u = ctx.base_url
+        master_bup = str(ctx.master.get("bookUrlPattern") or "").strip()
+        master_bup_norm = (
+            normalize_book_url_pattern(master_bup, base_url=base_u) if master_bup else ""
+        )
+        for idx, d in enumerate(ctx.deltas):
+            raw_bup = str(d.get("bookUrlPattern") or "").strip()
+            if raw_bup:
+                bup_vals.append(
+                    (idx, raw_bup, normalize_book_url_pattern(raw_bup, base_url=base_u))
+                )
+            elif "bookUrlPattern" in d:
+                d.pop("bookUrlPattern", None)
+                cleared += 1
+        if bup_vals:
+            norms = {n for _, _, n in bup_vals if n}
+            if master_bup_norm:
+                norms.add(master_bup_norm)
+            if len(norms) == 1:
+                # 优先保留原样中最清晰/频次最高的一条写入主源
+                best_bup = Counter(raw for _, raw, _ in bup_vals).most_common(1)[0][0]
+                ctx.master["bookUrlPattern"] = best_bup
+                ctx.consolidated_fields.add("bookUrlPattern")
+                hoisted_keys.append("bookUrlPattern")
+                for idx, _, _ in bup_vals:
+                    ctx.deltas[idx].pop("bookUrlPattern", None)
+                    cleared += 1
+
+    # 7. RSS 源默认值字段归一（type=0, showWebLog=false, cacheFirst=false, preload=false, enableJs=true...）与 sourceIcon 上提
+    if ctx.source_type == "rss":
+        for field_key, default_val in _RSS_DEFAULT_FIELDS.items():
+            eff_vals: set[tuple[type, Any]] = set()
+            for d in ctx.deltas:
+                raw_v = d.get(field_key)
+                v = default_val if raw_v is None else raw_v
+                eff_vals.add((type(v), v))
+            if field_key in ctx.master and ctx.master[field_key] is not None:
+                mv = ctx.master[field_key]
+                eff_vals.add((type(mv), mv))
+            if len(eff_vals) == 1:
+                _, v = next(iter(eff_vals))
+                if (type(v), v) != (type(default_val), default_val) or field_key in ctx.master:
+                    ctx.master[field_key] = v
+                ctx.consolidated_fields.add(field_key)
+                hoisted_keys.append(field_key)
+                for d in ctx.deltas:
+                    if field_key in d:
+                        d.pop(field_key, None)
+                        cleared += 1
+
+        # RSS sourceIcon 仅展示图标，投票上提主源并置空副源
+        icons = [
+            (idx, str(d.get("sourceIcon") or "").strip())
+            for idx, d in enumerate(ctx.deltas)
+            if str(d.get("sourceIcon") or "").strip()
+        ]
+        if icons:
+            best_icon = Counter(v for _, v in icons).most_common(1)[0][0]
+            ctx.master["sourceIcon"] = best_icon
+            ctx.consolidated_fields.add("sourceIcon")
+            hoisted_keys.append("sourceIcon")
+            for idx, _ in icons:
+                ctx.deltas[idx].pop("sourceIcon", None)
+                cleared += 1
+
     return FieldConsolidationReport(
         field="metadata",
         hoisted=bool(hoisted_keys),
@@ -816,11 +1070,11 @@ def _consolidate_header(ctx: _SiteWorkContext) -> FieldConsolidationReport:
 
 
 def _rule_explore_core_sig(re_dict: Any) -> str:
-    """提取 `ruleExplore` 的核心抓取键 `(bookList, bookUrl)` 签名，忽略展示子字段差异。"""
+    """提取 `ruleExplore` 的核心抓取键 `(bookList, bookUrl)` 签名（经选择器等价简写归一）。"""
     if not isinstance(re_dict, dict):
         return ""
-    bl = str(re_dict.get("bookList") or "").strip()
-    bu = str(re_dict.get("bookUrl") or "").strip()
+    bl = normalize_legado_selector(str(re_dict.get("bookList") or ""))
+    bu = normalize_legado_selector(str(re_dict.get("bookUrl") or ""))
     if not bl and not bu:
         return ""
     return f"{bl}\n{bu}"
@@ -1116,7 +1370,11 @@ def _consolidate_consensus(ctx: _SiteWorkContext) -> FieldConsolidationReport:
     cleared = 0
 
     # 1. 顶层一致性字段
-    for key in _CONSENSUS_TOP_FIELDS:
+    top_fields = list(_CONSENSUS_TOP_FIELDS)
+    if ctx.source_type == "rss" and "ruleContent" not in top_fields:
+        top_fields.append("ruleContent")
+    for key in top_fields:
+        is_rss_sel = ctx.source_type == "rss" and key in _RSS_SELECTOR_TOP_FIELDS
         defined: list[tuple[int, Any, str]] = []
         for idx, d in enumerate(ctx.deltas):
             if key not in d:
@@ -1126,12 +1384,18 @@ def _consolidate_consensus(ctx: _SiteWorkContext) -> FieldConsolidationReport:
                 d.pop(key, None)
                 cleared += 1
                 continue
+            if is_rss_sel and isinstance(val, str):
+                val = normalize_legado_selector(val)
+                d[key] = val
             defined.append((idx, val, _canonical_json(val)))
         if not defined:
             continue
         sigs = {sig for _, _, sig in defined}
         master_val = _clean_value(ctx.master.get(key))
         if master_val not in (None, "", {}, []):
+            if is_rss_sel and isinstance(master_val, str):
+                master_val = normalize_legado_selector(master_val)
+                ctx.master[key] = master_val
             sigs.add(_canonical_json(master_val))
         if len(sigs) == 1:
             ctx.master[key] = defined[0][1]
@@ -1141,7 +1405,10 @@ def _consolidate_consensus(ctx: _SiteWorkContext) -> FieldConsolidationReport:
                 ctx.deltas[idx].pop(key, None)
                 cleared += 1
 
-    # 2. 书源 ruleSearch / ruleBookInfo / ruleToc / ruleContent / ruleExplore 子字段一致性上提
+    # 2. 书源 ruleSearch / ruleBookInfo / ruleToc / ruleContent / ruleExplore 子字段：
+    #    - 先做 Legado 选择器等价简写归一（tag.a->a, class.x->.x, id.x->#x）
+    #    - 归一后一致直接上提主源并置空副源
+    #    - 若基础选择器一致且仅差末尾纯删除型 `##去广告正则`，安全并集去重后上提主源并置空副源
     if ctx.source_type == "book":
         for sec in _BOOK_RULE_SECTIONS:
             all_sub_keys: set[str] = set()
@@ -1150,6 +1417,7 @@ def _consolidate_consensus(ctx: _SiteWorkContext) -> FieldConsolidationReport:
                 if isinstance(sub, dict):
                     all_sub_keys.update(str(k) for k in sub.keys())
             for sub_key in sorted(all_sub_keys):
+                can_norm_sel = sub_key not in _NON_SELECTOR_SUBFIELDS
                 defined_sub: list[tuple[int, Any, str]] = []
                 for idx, d in enumerate(ctx.deltas):
                     sub = d.get(sec)
@@ -1162,19 +1430,43 @@ def _consolidate_consensus(ctx: _SiteWorkContext) -> FieldConsolidationReport:
                             d.pop(sec, None)
                         cleared += 1
                         continue
+                    if can_norm_sel and isinstance(val, str):
+                        val = normalize_legado_selector(val)
+                        sub[sub_key] = val
                     defined_sub.append((idx, val, _canonical_json(val)))
                 if not defined_sub:
                     continue
                 sigs = {sig for _, _, sig in defined_sub}
                 master_sec = ctx.master.get(sec)
+                master_norm_val: Any = None
                 if isinstance(master_sec, dict) and sub_key in master_sec:
                     mv = _clean_value(master_sec[sub_key])
                     if mv not in (None, "", {}, []):
+                        if can_norm_sel and isinstance(mv, str):
+                            mv = normalize_legado_selector(mv)
+                            master_sec[sub_key] = mv
+                        master_norm_val = mv
                         sigs.add(_canonical_json(mv))
+
+                hoist_val: Any = None
                 if len(sigs) == 1:
+                    hoist_val = defined_sub[0][1]
+                elif (
+                    can_norm_sel
+                    and sub_key in _TEXT_CLEANUP_SUBFIELDS
+                    and all(isinstance(v, str) for _, v, _ in defined_sub)
+                ):
+                    str_vals = [v for _, v, _ in defined_sub]
+                    if isinstance(master_norm_val, str):
+                        str_vals.insert(0, master_norm_val)
+                    merged_sel = _merge_same_base_deletion_selectors(str_vals)
+                    if merged_sel is not None:
+                        hoist_val = merged_sel
+
+                if hoist_val is not None:
                     if not isinstance(ctx.master.get(sec), dict):
                         ctx.master[sec] = {}
-                    ctx.master[sec][sub_key] = defined_sub[0][1]
+                    ctx.master[sec][sub_key] = hoist_val
                     ctx.consolidated_fields.add(f"{sec}.{sub_key}")
                     hoisted.append(f"{sec}.{sub_key}")
                     for idx, _, _ in defined_sub:
@@ -1423,7 +1715,9 @@ __all__ = [
     "consolidate_site_candidates",
     "materialize_candidate_rules",
     "merge_explore_to_json_array",
+    "normalize_book_url_pattern",
     "normalize_header_json",
+    "normalize_legado_selector",
     "normalize_search_url",
     "parse_explore_to_entries",
 ]
