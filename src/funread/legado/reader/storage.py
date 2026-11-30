@@ -184,14 +184,38 @@ class ReaderSourceCandidate(ReaderBase):
     needs_js: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     has_explore: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     quality_score: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
-    #: `"pending"`（待处理）| `"promoted"`（当前生效）| `"merged"`（已合成历史）| `"rejected"`（已忽略）
+    #: `"pending"`（待处理）| `"promoted"`（当前生效）| `"merged"`（已合成归档）| `"rejected"`（已忽略）
     status: Mapped[str] = mapped_column(String(24), nullable=False, default="pending", index=True)
+    #: 置真后表示 `source_json` 仅存相对站点主源 `reader_source_masters` 的增量 Delta。
+    is_delta: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     probe_ok: Mapped[Optional[bool]] = mapped_column(Boolean, nullable=True)
     probe_stage: Mapped[str] = mapped_column(String(32), nullable=False, default="")
     probe_elapsed_ms: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     probe_summary: Mapped[str] = mapped_column(String(512), nullable=False, default="")
     probe_error: Mapped[str] = mapped_column(String(1024), nullable=False, default="")
     probed_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, default=utcnow, onupdate=utcnow, nullable=False
+    )
+
+
+class ReaderSourceMaster(ReaderBase):
+    """站点主源（Master Base）：逐字段从同站多个候选抽取/合并出的公共底图。
+
+    - 同站候选在字段收敛后可将已吸收字段置空（`is_delta=True`），仅保留差异 Delta；
+    - 任何副源实测、晋升或查看完整 JSON 时，执行 `overlay(master_json, candidate_json)`
+      自动从主源补齐缺失字段；
+    - 当某副源所有字段都并入主源（Delta 归零）或与另一副源 Delta 完全一致时自动归档为 `merged`。
+    """
+
+    __tablename__ = "reader_source_masters"
+
+    source_type: Mapped[str] = mapped_column(String(32), primary_key=True)
+    url_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    master_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
+    consolidated_fields: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    source_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, default=utcnow, onupdate=utcnow, nullable=False
@@ -379,6 +403,9 @@ _ADDED_COLUMNS = {
         ("last_test_at", "TIMESTAMP NULL"),
         ("last_test_ok", "BOOLEAN NULL"),
         ("manual_locked", "BOOLEAN NOT NULL DEFAULT FALSE"),
+    ],
+    "reader_source_candidates": [
+        ("is_delta", "BOOLEAN NOT NULL DEFAULT FALSE"),
     ],
     "reader_shelf": [
         ("group", "VARCHAR(128) NOT NULL DEFAULT ''"),
@@ -1669,7 +1696,7 @@ def list_source_candidates(
         if not load_json:
             stmt = stmt.options(defer(ReaderSourceCandidate.source_json))
         if not include_rejected:
-            stmt = stmt.where(ReaderSourceCandidate.status != "rejected")
+            stmt = stmt.where(ReaderSourceCandidate.status.notin_(("rejected", "merged")))
         promoted_rank = case((ReaderSourceCandidate.status == "promoted", 0), else_=1)
         probe_rank = case(
             (ReaderSourceCandidate.probe_ok.is_(True), 0),
@@ -1868,6 +1895,136 @@ def promote_source_rules(
         return pref, cand
 
 
+def get_source_master(
+    source_type: str,
+    url_id: int,
+    *,
+    load_json: bool = True,
+    database_url: Optional[str] = None,
+) -> Optional[ReaderSourceMaster]:
+    """读取站点主源底图；`load_json=False` 时延迟加载 `master_json`。"""
+    session_factory = get_session_factory(database_url)
+    with session_factory() as session:
+        stmt = select(ReaderSourceMaster).where(
+            ReaderSourceMaster.source_type == source_type,
+            ReaderSourceMaster.url_id == int(url_id),
+        )
+        if not load_json:
+            stmt = stmt.options(defer(ReaderSourceMaster.master_json))
+        return session.scalar(stmt)
+
+
+def get_source_master_summary(
+    source_type: str,
+    url_id: int,
+    *,
+    preview_len: int = 160,
+    database_url: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """轻量读取站点主源元数据、体积及字段截断预览，不把完整 `master_json` 拖过公网。"""
+    explore_key = "exploreUrl" if source_type == "book" else "sortUrl"
+    uid = int(url_id)
+    session_factory = get_session_factory(database_url)
+    with session_factory() as session:
+        dialect = session.bind.dialect.name if session.bind is not None else ""
+        if dialect == "postgresql":
+            meta = session.execute(
+                text("""
+                    SELECT consolidated_fields,
+                           source_count,
+                           updated_at,
+                           octet_length(coalesce(master_json::text, ''))::integer AS master_bytes,
+                           octet_length(coalesce(master_json->>:exp_key, ''))::integer AS explore_bytes
+                    FROM reader_source_masters
+                    WHERE source_type = :st AND url_id = :uid
+                """),
+                {"st": source_type, "uid": uid, "exp_key": explore_key},
+            ).first()
+            if meta is None:
+                return None
+            previews: Dict[str, str] = {}
+            for key, preview, full_len in session.execute(
+                text("""
+                    SELECT e.key,
+                           CASE
+                               WHEN jsonb_typeof(e.value) = 'string' THEN left(e.value #>> '{}', :plen)
+                               ELSE left(e.value::text, :plen)
+                           END AS preview,
+                           CASE
+                               WHEN jsonb_typeof(e.value) = 'string' THEN char_length(e.value #>> '{}')
+                               ELSE char_length(e.value::text)
+                           END::integer AS full_len
+                    FROM reader_source_masters m,
+                         LATERAL jsonb_each(m.master_json::jsonb) AS e(key, value)
+                    WHERE m.source_type = :st AND m.url_id = :uid
+                """),
+                {"st": source_type, "uid": uid, "plen": int(preview_len)},
+            ).all():
+                val = str(preview or "").strip()
+                if int(full_len or 0) > int(preview_len):
+                    val = f"{val}…"
+                previews[str(key)] = val
+            return {
+                "consolidated_fields": list(meta[0] or []),
+                "source_count": int(meta[1] or 0),
+                "updated_at": meta[2],
+                "master_bytes": int(meta[3] or 0),
+                "explore_bytes": int(meta[4] or 0),
+                "field_previews": previews,
+            }
+
+        row = session.get(ReaderSourceMaster, (source_type, uid))
+        if row is None:
+            return None
+        mj = row.master_json if isinstance(row.master_json, dict) else {}
+        return {
+            "consolidated_fields": list(row.consolidated_fields or []),
+            "source_count": int(row.source_count or 0),
+            "updated_at": row.updated_at,
+            "master_bytes": len(
+                json.dumps(mj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            ),
+            "explore_bytes": len(str(mj.get(explore_key) or "").encode("utf-8")),
+            "field_previews": {
+                str(k): _format_preview_value(v, max_len=preview_len)
+                for k, v in mj.items()
+                if v not in (None, "", {}, [])
+            },
+        }
+
+
+def upsert_source_master(
+    source_type: str,
+    url_id: int,
+    master_json: Dict[str, Any],
+    *,
+    consolidated_fields: List[str],
+    source_count: int = 0,
+    database_url: Optional[str] = None,
+) -> ReaderSourceMaster:
+    """写入或更新站点主源底图。"""
+    clean_master = sanitize_json_value(master_json)
+    session_factory = get_session_factory(database_url)
+    with session_factory() as session:
+        row = session.get(ReaderSourceMaster, (source_type, int(url_id)))
+        if row is None:
+            row = ReaderSourceMaster(
+                source_type=source_type,
+                url_id=int(url_id),
+                master_json=clean_master,
+                consolidated_fields=list(consolidated_fields),
+                source_count=int(source_count),
+            )
+            session.add(row)
+        else:
+            row.master_json = clean_master
+            row.consolidated_fields = list(consolidated_fields)
+            row.source_count = int(source_count)
+        session.commit()
+        session.refresh(row)
+        return row
+
+
 def summarize_merge_queue(
     source_type: str,
     database_url: Optional[str] = None,
@@ -1885,7 +2042,7 @@ def summarize_merge_queue(
             )
             .where(
                 ReaderSourceCandidate.source_type == source_type,
-                ReaderSourceCandidate.status != "rejected",
+                ReaderSourceCandidate.status.notin_(("rejected", "merged")),
             )
             .group_by(ReaderSourceCandidate.url_id)
             .subquery()
@@ -1948,7 +2105,7 @@ def query_merge_queue(
             )
             .where(
                 ReaderSourceCandidate.source_type == source_type,
-                ReaderSourceCandidate.status != "rejected",
+                ReaderSourceCandidate.status.notin_(("rejected", "merged")),
             )
             .group_by(ReaderSourceCandidate.url_id)
             .subquery()
@@ -2074,7 +2231,7 @@ def compute_merge_queue_diffs(
                         FROM reader_source_candidates
                         WHERE source_type = :st
                           AND url_id = ANY(:ids)
-                          AND status <> 'rejected'
+                          AND status NOT IN ('rejected', 'merged')
                           AND source_json IS NOT NULL
                     ),
                     site_counts AS (
@@ -2137,7 +2294,7 @@ def compute_merge_queue_diffs(
             select(ReaderSourceCandidate.url_id, ReaderSourceCandidate.source_json).where(
                 ReaderSourceCandidate.source_type == source_type,
                 ReaderSourceCandidate.url_id.in_(ids),
-                ReaderSourceCandidate.status != "rejected",
+                ReaderSourceCandidate.status.notin_(("rejected", "merged")),
             )
         ).all():
             if isinstance(rules, dict):
@@ -2196,7 +2353,7 @@ def load_merge_site_previews(
                     active_cands AS (
                         SELECT id, source_json::jsonb AS jb
                         FROM all_cands
-                        WHERE status <> 'rejected' AND source_json IS NOT NULL
+                        WHERE status NOT IN ('rejected', 'merged') AND source_json IS NOT NULL
                     ),
                     tot AS (SELECT count(*) AS total_cnt FROM active_cands),
                     kv AS (
@@ -2298,7 +2455,7 @@ def load_merge_site_previews(
                     val = str(rules.get(url_key) or "").strip()
                     if val:
                         fallback_source_url = val
-                if status != "rejected":
+                if status not in ("rejected", "merged"):
                     active_pairs.append((cid_int, rules))
             else:
                 sizes_by_cand[cid_int] = (0, 0)
@@ -2328,6 +2485,7 @@ __all__ = [
     "ReaderRssSubscription",
     "ReaderShelfBook",
     "ReaderSourceCandidate",
+    "ReaderSourceMaster",
     "ReaderSourcePref",
     "claim_local_data",
     "clear_chapter_cache",
@@ -2344,6 +2502,8 @@ __all__ = [
     "get_session_factory",
     "get_shelf_book",
     "get_source_candidate",
+    "get_source_master",
+    "get_source_master_summary",
     "get_subscription",
     "init_reader_db",
     "list_cached_chapter_indexes",
@@ -2373,6 +2533,7 @@ __all__ = [
     "summarize_merge_queue",
     "upsert_shelf_book",
     "upsert_source_candidates",
+    "upsert_source_master",
     "upsert_source_prefs",
     "upsert_subscription",
 ]

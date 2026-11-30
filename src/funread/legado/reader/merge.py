@@ -171,6 +171,8 @@ def canonicalize_source_rules(raw: dict[str, Any], source_type: str = "book") ->
     for key, value in raw.items():
         if key in NON_SEMANTIC_FIELDS:
             continue
+        if key == "bookSourceType" and (value is None or value == 0 or value == "0"):
+            continue
         norm = _clean_value(value)
         if norm is None or norm == "" or norm == {} or norm == []:
             continue
