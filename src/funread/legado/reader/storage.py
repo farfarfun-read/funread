@@ -24,6 +24,7 @@ funauth 要求 **SQLAlchemy async + Python 3.12**，而本包的下限是 3.11�
 """
 
 import hashlib
+import json
 import re
 from datetime import datetime
 from typing import Any, Dict, List, Optional
@@ -1651,15 +1652,22 @@ def list_source_candidates(
     source_type: str,
     url_id: int,
     include_rejected: bool = True,
+    *,
+    load_json: bool = True,
     database_url: Optional[str] = None,
 ) -> List[ReaderSourceCandidate]:
-    """列出某一个 `url_id` 下的全部候选版本：生效版优先 → 探测通过优先 → 质量分优先。"""
+    """列出某一个 `url_id` 下的全部候选版本：生效版优先 → 探测通过优先 → 质量分优先。
+
+    `load_json=False` 时延迟加载 `source_json`，避免拉取多候选大站数 MB JSON。
+    """
     session_factory = get_session_factory(database_url)
     with session_factory() as session:
         stmt = select(ReaderSourceCandidate).where(
             ReaderSourceCandidate.source_type == source_type,
             ReaderSourceCandidate.url_id == int(url_id),
         )
+        if not load_json:
+            stmt = stmt.options(defer(ReaderSourceCandidate.source_json))
         if not include_rejected:
             stmt = stmt.where(ReaderSourceCandidate.status != "rejected")
         promoted_rank = case((ReaderSourceCandidate.status == "promoted", 0), else_=1)
@@ -1864,7 +1872,7 @@ def summarize_merge_queue(
     source_type: str,
     database_url: Optional[str] = None,
 ) -> Dict[str, int]:
-    """统计合并中心顶部概览指标。"""
+    """统计合并中心顶部概览指标（单次 SQL 往返完成全部 4 项计数）。"""
     session_factory = get_session_factory(database_url)
     with session_factory() as session:
         per_site = (
@@ -1882,38 +1890,35 @@ def summarize_merge_queue(
             .group_by(ReaderSourceCandidate.url_id)
             .subquery()
         )
-        total_sites = session.scalar(select(func.count()).select_from(per_site)) or 0
-        conflict_sites = (
-            session.scalar(
-                select(func.count())
-                .select_from(per_site)
-                .where(per_site.c.total_cnt >= 2, per_site.c.pending_cnt >= 1)
+        locked_scalar = (
+            select(func.count(ReaderSourcePref.url_id))
+            .where(
+                ReaderSourcePref.source_type == source_type,
+                ReaderSourcePref.manual_locked.is_(True),
             )
-            or 0
+            .scalar_subquery()
         )
-        pending_candidates = (
-            session.scalar(
-                select(func.count(ReaderSourceCandidate.id)).where(
-                    ReaderSourceCandidate.source_type == source_type,
-                    ReaderSourceCandidate.status == "pending",
-                )
-            )
-            or 0
-        )
-        locked_sites = (
-            session.scalar(
-                select(func.count(ReaderSourcePref.url_id)).where(
-                    ReaderSourcePref.source_type == source_type,
-                    ReaderSourcePref.manual_locked.is_(True),
-                )
-            )
-            or 0
-        )
+        row = session.execute(
+            select(
+                func.count().label("total_sites"),
+                func.coalesce(
+                    func.sum(
+                        case(
+                            ((per_site.c.total_cnt >= 2) & (per_site.c.pending_cnt >= 1), 1),
+                            else_=0,
+                        )
+                    ),
+                    0,
+                ).label("conflict_sites"),
+                func.coalesce(func.sum(per_site.c.pending_cnt), 0).label("pending_candidates"),
+                locked_scalar.label("locked_sites"),
+            ).select_from(per_site)
+        ).one()
         return {
-            "total_sites": int(total_sites),
-            "conflict_sites": int(conflict_sites),
-            "pending_candidates": int(pending_candidates),
-            "locked_sites": int(locked_sites),
+            "total_sites": int(row.total_sites or 0),
+            "conflict_sites": int(row.conflict_sites or 0),
+            "pending_candidates": int(row.pending_candidates or 0),
+            "locked_sites": int(row.locked_sites or 0),
         }
 
 
@@ -1948,17 +1953,33 @@ def query_merge_queue(
             .group_by(ReaderSourceCandidate.url_id)
             .subquery()
         )
-        stmt = select(
-            per_site.c.url_id,
-            per_site.c.candidate_count,
-            per_site.c.pending_count,
-            per_site.c.probed_ok_count,
-            per_site.c.latest_at,
-            ReaderSourcePref,
-        ).outerjoin(
-            ReaderSourcePref,
-            (ReaderSourcePref.source_type == source_type)
-            & (ReaderSourcePref.url_id == per_site.c.url_id),
+        url_key = "bookSourceUrl" if source_type == "book" else "sourceUrl"
+        dialect = session.bind.dialect.name if session.bind is not None else ""
+        if dialect == "postgresql":
+            pref_url_col = func.coalesce(ReaderSourcePref.source_json.op("->>")(url_key), "").label(
+                "pref_source_url"
+            )
+        else:
+            pref_url_col = func.coalesce(
+                func.json_extract(ReaderSourcePref.source_json, f"$.{url_key}"), ""
+            ).label("pref_source_url")
+
+        stmt = (
+            select(
+                per_site.c.url_id,
+                per_site.c.candidate_count,
+                per_site.c.pending_count,
+                per_site.c.probed_ok_count,
+                per_site.c.latest_at,
+                ReaderSourcePref,
+                pref_url_col,
+            )
+            .options(defer(ReaderSourcePref.source_json))
+            .outerjoin(
+                ReaderSourcePref,
+                (ReaderSourcePref.source_type == source_type)
+                & (ReaderSourcePref.url_id == per_site.c.url_id),
+            )
         )
         if only_conflicts:
             stmt = stmt.where(per_site.c.candidate_count >= 2, per_site.c.pending_count >= 1)
@@ -1982,7 +2003,7 @@ def query_merge_queue(
         ).all()
 
         items: List[Dict[str, Any]] = []
-        for url_id, cand_cnt, pending_cnt, ok_cnt, latest_at, pref in rows:
+        for url_id, cand_cnt, pending_cnt, ok_cnt, latest_at, pref, pref_source_url in rows:
             items.append(
                 {
                     "url_id": int(url_id),
@@ -1991,9 +2012,311 @@ def query_merge_queue(
                     "probed_ok_count": int(ok_cnt or 0),
                     "latest_at": latest_at,
                     "pref": pref,
+                    "source_url": str(pref_source_url or ""),
                 }
             )
         return items, total
+
+
+def _sort_diff_keys(keys: set[str], preferred: tuple[str, ...]) -> list[str]:
+    ordered = [k for k in preferred if k in keys]
+    rest = sorted(k for k in keys if k not in preferred)
+    return ordered + rest
+
+
+def _format_preview_value(value: Any, max_len: int = 160) -> str:
+    if value is None or value == "":
+        return ""
+    if isinstance(value, str):
+        text = value.strip()
+    else:
+        text = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    if len(text) > max_len:
+        return f"{text[:max_len]}…"
+    return text
+
+
+def compute_merge_queue_diffs(
+    source_type: str,
+    url_ids: List[int],
+    *,
+    database_url: Optional[str] = None,
+) -> tuple[Dict[int, List[str]], Dict[int, str]]:
+    """批量计算合并队列当前页各站点的差异核心字段与备用源 URL。
+
+    PostgreSQL 端直接在数据库内用 `jsonb_each` 完成聚合，只回传几 KB 字段名，
+    避免把整页几百条候选数 MB 的 `source_json` 拖过公网。
+    """
+    from .merge import (
+        BOOK_CORE_FIELDS,
+        NON_SEMANTIC_FIELDS,
+        RSS_CORE_FIELDS,
+        compute_candidate_diff,
+    )
+
+    ids = [int(uid) for uid in url_ids]
+    diffs_by_url: Dict[int, List[str]] = {uid: [] for uid in ids}
+    urls_by_url: Dict[int, str] = {}
+    if not ids:
+        return diffs_by_url, urls_by_url
+
+    preferred = BOOK_CORE_FIELDS if source_type == "book" else RSS_CORE_FIELDS
+    url_key = "bookSourceUrl" if source_type == "book" else "sourceUrl"
+    session_factory = get_session_factory(database_url)
+    with session_factory() as session:
+        dialect = session.bind.dialect.name if session.bind is not None else ""
+        if dialect == "postgresql":
+            raw_sets: Dict[int, set[str]] = {uid: set() for uid in ids}
+            combined_rows = session.execute(
+                text("""
+                    WITH active_cands AS (
+                        SELECT id, url_id, source_json, source_json::jsonb AS jb
+                        FROM reader_source_candidates
+                        WHERE source_type = :st
+                          AND url_id = ANY(:ids)
+                          AND status <> 'rejected'
+                          AND source_json IS NOT NULL
+                    ),
+                    site_counts AS (
+                        SELECT url_id, count(*) AS total_cnt
+                        FROM active_cands
+                        GROUP BY url_id
+                        HAVING count(*) >= 2
+                    ),
+                    kv AS (
+                        SELECT a.url_id, e.key, e.value
+                        FROM active_cands a
+                        JOIN site_counts sc ON sc.url_id = a.url_id
+                        CROSS JOIN LATERAL jsonb_each(a.jb) AS e(key, value)
+                        WHERE NOT (e.key = ANY(:ignored))
+                          AND e.value <> 'null'::jsonb
+                          AND e.value <> '""'::jsonb
+                          AND e.value <> '{}'::jsonb
+                          AND e.value <> '[]'::jsonb
+                    ),
+                    diffs AS (
+                        SELECT 'diff'::text AS kind, kv.url_id, kv.key AS col_a, ''::text AS col_b
+                        FROM kv
+                        JOIN site_counts sc ON sc.url_id = kv.url_id
+                        GROUP BY kv.url_id, kv.key, sc.total_cnt
+                        HAVING count(*) < sc.total_cnt OR count(DISTINCT kv.value) > 1
+                    ),
+                    urls AS (
+                        SELECT DISTINCT ON (url_id)
+                               'url'::text AS kind,
+                               url_id,
+                               ''::text AS col_a,
+                               coalesce(source_json->>:url_key, '') AS col_b
+                        FROM active_cands
+                        ORDER BY url_id, id DESC
+                    )
+                    SELECT kind, url_id, col_a, col_b FROM diffs
+                    UNION ALL
+                    SELECT kind, url_id, col_a, col_b FROM urls
+                """),
+                {
+                    "st": source_type,
+                    "ids": ids,
+                    "ignored": list(NON_SEMANTIC_FIELDS),
+                    "url_key": url_key,
+                },
+            ).all()
+            for kind, uid, col_a, col_b in combined_rows:
+                uid_int = int(uid)
+                if kind == "diff":
+                    raw_sets.setdefault(uid_int, set()).add(str(col_a))
+                elif col_b:
+                    urls_by_url[uid_int] = str(col_b)
+            for uid, keys in raw_sets.items():
+                diffs_by_url[uid] = _sort_diff_keys(keys, preferred)
+            return diffs_by_url, urls_by_url
+
+        # SQLite 回退路径（本地库极快）
+        cands_by_url: Dict[int, list[dict[str, Any]]] = {uid: [] for uid in ids}
+        for uid, rules in session.execute(
+            select(ReaderSourceCandidate.url_id, ReaderSourceCandidate.source_json).where(
+                ReaderSourceCandidate.source_type == source_type,
+                ReaderSourceCandidate.url_id.in_(ids),
+                ReaderSourceCandidate.status != "rejected",
+            )
+        ).all():
+            if isinstance(rules, dict):
+                uid_int = int(uid)
+                cands_by_url.setdefault(uid_int, []).append(rules)
+                if uid_int not in urls_by_url:
+                    val = str(rules.get(url_key) or "").strip()
+                    if val:
+                        urls_by_url[uid_int] = val
+        for uid, rules_list in cands_by_url.items():
+            diffs_by_url[uid] = compute_candidate_diff(rules_list, source_type=source_type)
+        return diffs_by_url, urls_by_url
+
+
+def load_merge_site_previews(
+    source_type: str,
+    url_id: int,
+    *,
+    preview_len: int = 160,
+    database_url: Optional[str] = None,
+) -> Dict[str, Any]:
+    """轻量加载单个合并站点的差异字段、字段截断预览与各候选字节体积。
+
+    PostgreSQL 端直接在库内裁剪预览（每格最多 `preview_len` 字），
+    60+ 候选的大站也只需传输几十 KB，彻底告别数 MB `source_json` 拖慢对比抽屉。
+    """
+    from .merge import (
+        BOOK_CORE_FIELDS,
+        NON_SEMANTIC_FIELDS,
+        RSS_CORE_FIELDS,
+        compute_candidate_diff,
+    )
+
+    preferred = BOOK_CORE_FIELDS if source_type == "book" else RSS_CORE_FIELDS
+    url_key = "bookSourceUrl" if source_type == "book" else "sourceUrl"
+    explore_key = "exploreUrl" if source_type == "book" else "sortUrl"
+    uid = int(url_id)
+
+    previews_by_cand: Dict[int, Dict[str, str]] = {}
+    sizes_by_cand: Dict[int, tuple[int, int]] = {}
+    fallback_source_url = ""
+    diff_fields: List[str] = []
+
+    session_factory = get_session_factory(database_url)
+    with session_factory() as session:
+        dialect = session.bind.dialect.name if session.bind is not None else ""
+        if dialect == "postgresql":
+            # 单次往返同时返回：所有候选字节数/源 URL + 活跃候选差异字段的截断预览
+            combined_rows = session.execute(
+                text("""
+                    WITH all_cands AS (
+                        SELECT id, status, source_json
+                        FROM reader_source_candidates
+                        WHERE source_type = :st AND url_id = :uid
+                    ),
+                    active_cands AS (
+                        SELECT id, source_json::jsonb AS jb
+                        FROM all_cands
+                        WHERE status <> 'rejected' AND source_json IS NOT NULL
+                    ),
+                    tot AS (SELECT count(*) AS total_cnt FROM active_cands),
+                    kv AS (
+                        SELECT a.id, e.key, e.value
+                        FROM active_cands a
+                        CROSS JOIN LATERAL jsonb_each(a.jb) AS e(key, value)
+                        WHERE NOT (e.key = ANY(:ignored))
+                          AND e.value <> 'null'::jsonb
+                          AND e.value <> '""'::jsonb
+                          AND e.value <> '{}'::jsonb
+                          AND e.value <> '[]'::jsonb
+                    ),
+                    diff_keys AS (
+                        SELECT kv.key
+                        FROM kv, tot
+                        WHERE tot.total_cnt >= 2
+                        GROUP BY kv.key, tot.total_cnt
+                        HAVING count(*) < tot.total_cnt OR count(DISTINCT kv.value) > 1
+                    ),
+                    meta_rows AS (
+                        SELECT 'meta'::text AS kind,
+                               id,
+                               coalesce(source_json->>:url_key, '') AS col_key,
+                               ''::text AS preview,
+                               octet_length(coalesce(source_json::text, ''))::integer AS num_a,
+                               octet_length(coalesce(source_json->>:exp_key, ''))::integer AS num_b
+                        FROM all_cands
+                    ),
+                    preview_rows AS (
+                        SELECT 'diff'::text AS kind,
+                               kv.id,
+                               kv.key AS col_key,
+                               CASE
+                                   WHEN jsonb_typeof(kv.value) = 'string' THEN left(kv.value #>> '{}', :plen)
+                                   ELSE left(kv.value::text, :plen)
+                               END AS preview,
+                               CASE
+                                   WHEN jsonb_typeof(kv.value) = 'string' THEN char_length(kv.value #>> '{}')
+                                   ELSE char_length(kv.value::text)
+                               END::integer AS num_a,
+                               0::integer AS num_b
+                        FROM kv
+                        JOIN diff_keys dk ON dk.key = kv.key
+                    )
+                    SELECT kind, id, col_key, preview, num_a, num_b FROM meta_rows
+                    UNION ALL
+                    SELECT kind, id, col_key, preview, num_a, num_b FROM preview_rows
+                """),
+                {
+                    "st": source_type,
+                    "uid": uid,
+                    "exp_key": explore_key,
+                    "url_key": url_key,
+                    "ignored": list(NON_SEMANTIC_FIELDS),
+                    "plen": int(preview_len),
+                },
+            ).all()
+            diff_key_set: set[str] = set()
+            for kind, cid, col_key, preview, num_a, num_b in combined_rows:
+                cid_int = int(cid)
+                if kind == "meta":
+                    sizes_by_cand[cid_int] = (int(num_a or 0), int(num_b or 0))
+                    if not fallback_source_url and col_key:
+                        fallback_source_url = str(col_key)
+                else:
+                    k = str(col_key)
+                    diff_key_set.add(k)
+                    text_val = str(preview or "").strip()
+                    if int(num_a or 0) > int(preview_len):
+                        text_val = f"{text_val}…"
+                    previews_by_cand.setdefault(cid_int, {})[k] = text_val
+            diff_fields = _sort_diff_keys(diff_key_set, preferred)
+            return {
+                "diff_fields": diff_fields,
+                "previews_by_cand": previews_by_cand,
+                "sizes_by_cand": sizes_by_cand,
+                "fallback_source_url": fallback_source_url,
+            }
+
+        # SQLite 回退路径
+        rows = session.execute(
+            select(
+                ReaderSourceCandidate.id,
+                ReaderSourceCandidate.status,
+                ReaderSourceCandidate.source_json,
+            ).where(
+                ReaderSourceCandidate.source_type == source_type,
+                ReaderSourceCandidate.url_id == uid,
+            )
+        ).all()
+        active_pairs: list[tuple[int, dict[str, Any]]] = []
+        for cid, status, rules in rows:
+            cid_int = int(cid)
+            if isinstance(rules, dict):
+                r_bytes = len(json.dumps(rules, ensure_ascii=False, separators=(",", ":")).encode())
+                e_bytes = len(str(rules.get(explore_key) or "").encode("utf-8"))
+                sizes_by_cand[cid_int] = (r_bytes, e_bytes)
+                if not fallback_source_url:
+                    val = str(rules.get(url_key) or "").strip()
+                    if val:
+                        fallback_source_url = val
+                if status != "rejected":
+                    active_pairs.append((cid_int, rules))
+            else:
+                sizes_by_cand[cid_int] = (0, 0)
+        diff_fields = compute_candidate_diff(
+            [rules for _, rules in active_pairs], source_type=source_type
+        )
+        for cid_int, rules in active_pairs:
+            previews_by_cand[cid_int] = {
+                field: _format_preview_value(rules.get(field), max_len=preview_len)
+                for field in diff_fields
+                if rules.get(field) not in (None, "", {}, [])
+            }
+        return {
+            "diff_fields": diff_fields,
+            "previews_by_cand": previews_by_cand,
+            "sizes_by_cand": sizes_by_cand,
+            "fallback_source_url": fallback_source_url,
+        }
 
 
 __all__ = [
@@ -2010,6 +2333,7 @@ __all__ = [
     "clear_chapter_cache",
     "compute_article_key",
     "compute_book_key",
+    "compute_merge_queue_diffs",
     "compute_sub_id",
     "count_read",
     "count_read_by_subscriptions",
@@ -2029,6 +2353,7 @@ __all__ = [
     "list_source_candidates",
     "list_source_prefs",
     "list_subscriptions",
+    "load_merge_site_previews",
     "mark_all_read",
     "promote_source_rules",
     "query_merge_queue",

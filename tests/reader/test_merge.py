@@ -12,10 +12,14 @@ from funread.legado.reader import (
     CandidateProbeResult,
     SourceRegistry,
     ai_merge_candidates,
+    compact_explore_url,
     compute_candidate_diff,
+    compute_merge_queue_diffs,
     compute_semantic_md5,
     is_ai_merge_configured,
     list_source_candidates,
+    load_merge_site_previews,
+    merge_explore_urls,
     probe_source_rules,
     promote_source_rules,
     query_merge_queue,
@@ -500,3 +504,106 @@ def test_sanitize_json_value_and_storage_strip_nul_and_surrogates(db_url):
     assert "\x00" not in json.dumps(pref_after.source_json, ensure_ascii=False)
     assert "\x00" not in json.dumps(cand_after.source_json, ensure_ascii=False)
     assert pref_after.name == "读书阁子"
+
+
+def test_compact_and_merge_explore_urls():
+    # 1. 带缩进、空 style 和重复 URL 的 JSON 数组 -> 自动去重且转紧凑格式
+    pretty_json = json.dumps(
+        [
+            {"title": "男生榜", "url": "", "style": {"layout_flexGrow": 1}},
+            {"title": "玄幻", "url": "https://merge.example.com/sort/1/", "style": {}},
+            {"title": "玄幻(重复)", "url": "/sort/1", "style": {}},
+            {"title": "都市", "url": "/sort/2", "style": {"layout_flexBasisPercent": 0.5}},
+        ],
+        ensure_ascii=False,
+        indent=2,
+    )
+    compacted = compact_explore_url(pretty_json, base_url="https://merge.example.com")
+    parsed = json.loads(compacted)
+    assert len(parsed) == 3  # 重复的 /sort/1 被去掉
+    assert "style" not in parsed[1]  # 空 style 被剥离
+    assert "\n" not in compacted  # 紧凑序列化
+
+    # 2. 无 style、无分组头的 JSON 数组直接压缩为极简 `名称::URL` 文本行
+    simple_json = json.dumps(
+        [
+            {"title": "玄幻", "url": "/xuanhuan"},
+            {"title": "仙侠", "url": "/xianxia"},
+        ],
+        ensure_ascii=False,
+        indent=2,
+    )
+    assert compact_explore_url(simple_json) == "玄幻::/xuanhuan\n仙侠::/xianxia"
+
+    # 3. 动态 JS 脚本原样保留绝不破坏
+    js_explore = "@js:\nconst list = [{title:'A',url:'/a'}]; JSON.stringify(list)"
+    assert compact_explore_url(js_explore) == js_explore
+
+    # 4. 同站多候选合并：按 URL 去重并集 + 仅合并 ruleExplore 兼容的 donor
+    base = {
+        **BASE_BOOK,
+        "exploreUrl": "玄幻::/xuanhuan\n都市::/dushi",
+        "ruleExplore": {"bookList": "class.exp", "name": "a@text", "bookUrl": "a@href"},
+    }
+    donor_compat = {
+        **BASE_BOOK,
+        "exploreUrl": "都市::https://merge.example.com/dushi/\n仙侠::/xianxia\n科幻::/kehuan",
+        "ruleExplore": {"bookList": "class.exp", "name": "a@text", "bookUrl": "a@href"},
+    }
+    donor_incompat = {
+        **BASE_BOOK,
+        "exploreUrl": "不兼容接口::/api/v9/books",
+        "ruleExplore": {"bookList": "$.data.list", "name": "$.title", "bookUrl": "$.id"},
+    }
+    merged, filled = safe_merge_rules(base, [donor_compat, donor_incompat], source_type="book")
+    assert merged["exploreUrl"] == "玄幻::/xuanhuan\n都市::/dushi\n仙侠::/xianxia\n科幻::/kehuan"
+    assert any(f.startswith("exploreUrl(+2") for f in filled)
+    assert "/api/v9/books" not in merged["exploreUrl"]
+
+    # 直接调用 merge_explore_urls 验证去重计数与体积统计
+    out, added, _ = merge_explore_urls(
+        "玄幻::/xuanhuan",
+        ["玄幻::/xuanhuan\n历史::/lishi"],
+        base_url="https://merge.example.com",
+    )
+    assert out == "玄幻::/xuanhuan\n历史::/lishi"
+    assert added == 1
+
+
+def test_merge_queue_diffs_and_site_previews(registry, db_url):
+    v1 = {
+        **BASE_BOOK,
+        "exploreUrl": "玄幻::/xuanhuan\n" + "分类::/c/" + ("a" * 300),
+        "ruleExplore": {"bookList": "class.exp", "name": "a@text", "bookUrl": "a@href"},
+    }
+    v2 = {
+        **BASE_BOOK,
+        "searchUrl": "/v2/search?q={{key}}",
+        "exploreUrl": "玄幻::/xuanhuan",
+        "ruleExplore": {"bookList": "class.exp", "name": "a@text", "bookUrl": "a@href"},
+    }
+    assert registry.ingest([[v1, v2]], origin_label="collect:test") == 1
+    items, total = storage.query_merge_queue("book", database_url=db_url)
+    assert total == 1
+    uid = items[0]["url_id"]
+    assert items[0]["source_url"] == "https://merge.example.com"
+
+    diffs, urls = compute_merge_queue_diffs("book", [uid], database_url=db_url)
+    assert "searchUrl" in diffs[uid]
+    assert "exploreUrl" in diffs[uid]
+    assert urls[uid] == "https://merge.example.com"
+
+    cands_light = list_source_candidates("book", uid, load_json=False, database_url=db_url)
+    assert len(cands_light) == 2
+
+    prev = load_merge_site_previews("book", uid, preview_len=80, database_url=db_url)
+    assert "searchUrl" in prev["diff_fields"]
+    assert "exploreUrl" in prev["diff_fields"]
+    assert prev["fallback_source_url"] == "https://merge.example.com"
+    for c in cands_light:
+        r_bytes, e_bytes = prev["sizes_by_cand"][c.id]
+        assert r_bytes > 0
+        assert e_bytes > 0
+        # 预览长度受 preview_len 约束（加上省略号 <= 81）
+        for text_val in prev["previews_by_cand"].get(c.id, {}).values():
+            assert len(text_val) <= 81

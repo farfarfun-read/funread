@@ -148,19 +148,25 @@ def _clean_value(value: Any) -> Any:
 
 
 def strip_storage_bloat(raw: dict[str, Any]) -> dict[str, Any]:
-    """清理落库前无需保留的超大注释字段，并剔除非法 NUL 字节与孤立代理项。"""
-    return {
+    """清理落库前无需保留的超大注释字段，剔除非法 NUL/代理项并紧凑化 `exploreUrl`。"""
+    cleaned = {
         sanitize_json_value(key) if isinstance(key, str) else key: sanitize_json_value(
             copy.deepcopy(value)
         )
         for key, value in raw.items()
         if key not in ("bookSourceComment", "sourceComment")
     }
+    raw_explore = cleaned.get("exploreUrl")
+    if isinstance(raw_explore, str) and raw_explore.strip():
+        base_url = str(cleaned.get("bookSourceUrl") or "").strip()
+        cleaned["exploreUrl"] = compact_explore_url(raw_explore, base_url=base_url)
+    return cleaned
 
 
 def canonicalize_source_rules(raw: dict[str, Any], source_type: str = "book") -> dict[str, Any]:
     """生成用于 L0 语义去重的规范化规则对象（剥离注释、时间戳、权重等噪声）。"""
     url_key = "bookSourceUrl" if source_type == "book" else "sourceUrl"
+    base_url = str(raw.get(url_key) or "").strip()
     cleaned: dict[str, Any] = {}
     for key, value in raw.items():
         if key in NON_SEMANTIC_FIELDS:
@@ -170,6 +176,8 @@ def canonicalize_source_rules(raw: dict[str, Any], source_type: str = "book") ->
             continue
         if key == url_key and isinstance(norm, str):
             norm = _normalize_url_identity(norm)
+        elif key == "exploreUrl" and isinstance(norm, str):
+            norm = compact_explore_url(norm, base_url=base_url)
         cleaned[str(key)] = norm
     return cleaned
 
@@ -223,12 +231,229 @@ def compute_candidate_diff(
     return differing
 
 
+def _normalize_explore_item_url(url: str, base_url: str = "") -> str:
+    """归一化发现页条目 URL，用于去重比对（保留 {{page}} 与请求选项）。"""
+    text = url.strip()
+    if not text:
+        return ""
+    head, sep, tail = text.partition(",{")
+    norm_head = _normalize_url_identity(head)
+    if base_url:
+        norm_base = _normalize_url_identity(base_url)
+        if norm_base and norm_head.startswith(norm_base):
+            rel = norm_head[len(norm_base) :]
+            if not rel or rel.startswith("/") or rel.startswith("?"):
+                norm_head = rel or "/"
+    return f"{norm_head},{{{tail.strip()}" if sep else norm_head
+
+
+def _is_dynamic_explore_url(raw: str) -> bool:
+    stripped = raw.lstrip()
+    if not stripped:
+        return False
+    lower = stripped.lower()
+    return (
+        lower.startswith("@js:") or lower.startswith("<js>") or "<js>" in lower or "\n@js:" in lower
+    )
+
+
+def _parse_explore_entries(raw: str) -> tuple[Optional[list[dict[str, Any]]], bool]:
+    """解析静态 `exploreUrl` 为标准化条目列表 `(entries, is_json_format)`。
+
+    返回 `(None, False)` 表示动态 JS 或非标准单引号 JSON（原样保留，绝不破坏）。
+    """
+    text = raw.strip()
+    if not text or _is_dynamic_explore_url(text):
+        return None, False
+
+    if text.startswith("["):
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError:
+            return None, False
+        if not isinstance(parsed, list):
+            return None, False
+        entries: list[dict[str, Any]] = []
+        for item in parsed:
+            if not isinstance(item, dict):
+                return None, False
+            title = str(item.get("title") or item.get("name") or "").strip()
+            url = str(item.get("url") or "").strip()
+            raw_style = item.get("style")
+            style = (
+                {k: v for k, v in raw_style.items() if v is not None and v != ""}
+                if isinstance(raw_style, dict)
+                else None
+            )
+            if not title and not url:
+                continue
+            entry: dict[str, Any] = {"title": title, "url": url}
+            if style:
+                entry["style"] = style
+            entries.append(entry)
+        return entries, True
+
+    # 多行 `标题::URL` 格式
+    entries = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        title, sep, url = line.partition("::")
+        if sep:
+            title_s, url_s = title.strip(), url.strip()
+            if title_s or url_s:
+                entries.append({"title": title_s, "url": url_s})
+        else:
+            entries.append({"title": "", "url": line})
+    return entries, False
+
+
+def _serialize_explore_entries(entries: list[dict[str, Any]], *, prefer_json: bool) -> str:
+    if not entries:
+        return ""
+    has_style = any(bool(item.get("style")) for item in entries)
+    has_header = any(not item.get("url") for item in entries)
+    can_plain = (
+        not has_style
+        and not has_header
+        and all(
+            "\n" not in item["title"]
+            and "::" not in item["title"]
+            and "\n" not in item["url"]
+            and "::" not in item["url"]
+            for item in entries
+        )
+    )
+    if can_plain:
+        return "\n".join(
+            f"{item['title']}::{item['url']}" if item["title"] else item["url"] for item in entries
+        )
+    if prefer_json or has_style or has_header:
+        return json.dumps(entries, ensure_ascii=False, separators=(",", ":"))
+    return "\n".join(
+        f"{item['title']}::{item['url']}" if item["title"] else item["url"] for item in entries
+    )
+
+
+def compact_explore_url(raw: str, *, base_url: str = "") -> str:
+    """对单条静态 `exploreUrl` 去重、去掉缩进与空 `style`，保持语义等价。
+
+    动态 `@js:` / `<js>` 脚本或非标准单引号 JSON 原样返回。
+    """
+    entries, is_json = _parse_explore_entries(raw)
+    if entries is None:
+        return raw.strip()
+    deduped: list[dict[str, Any]] = []
+    seen_urls: set[str] = set()
+    seen_headers: set[str] = set()
+    for item in entries:
+        url = item["url"]
+        if url:
+            key = _normalize_explore_item_url(url, base_url=base_url)
+            if key in seen_urls:
+                continue
+            seen_urls.add(key)
+            deduped.append(item)
+        else:
+            hdr = item["title"]
+            if hdr in seen_headers:
+                continue
+            seen_headers.add(hdr)
+            deduped.append(item)
+    compacted = _serialize_explore_entries(deduped, prefer_json=is_json)
+    # 绝不让压缩结果反而比原始文本更长
+    return (
+        compacted
+        if len(compacted.encode("utf-8")) <= len(raw.strip().encode("utf-8"))
+        else raw.strip()
+    )
+
+
+def merge_explore_urls(
+    base_explore: str,
+    donor_explores: list[str],
+    *,
+    base_url: str = "",
+) -> tuple[str, int, int]:
+    """将基准 `exploreUrl` 与兼容 donor 的 `exploreUrl` 按 URL 去重合并并紧凑化。
+
+    Returns:
+        `(merged_explore_url, added_item_count, saved_bytes)`
+    """
+    base_text = (base_explore or "").strip()
+    if _is_dynamic_explore_url(base_text):
+        return base_text, 0, 0
+
+    base_entries, base_is_json = _parse_explore_entries(base_text)
+    if base_text and base_entries is None:
+        # 基准是非标准 JSON / 不可解析格式，原样保留避免破坏
+        return base_text, 0, 0
+
+    merged: list[dict[str, Any]] = []
+    seen_urls: set[str] = set()
+    seen_headers: set[str] = set()
+    prefer_json = base_is_json
+
+    def _append_entries(items: list[dict[str, Any]], *, count_new: bool) -> int:
+        added = 0
+        for item in items:
+            url = item["url"]
+            if url:
+                key = _normalize_explore_item_url(url, base_url=base_url)
+                if key in seen_urls:
+                    continue
+                seen_urls.add(key)
+                merged.append(item)
+                if count_new:
+                    added += 1
+            else:
+                hdr = item["title"]
+                if hdr in seen_headers:
+                    continue
+                seen_headers.add(hdr)
+                merged.append(item)
+        return added
+
+    if base_entries:
+        _append_entries(base_entries, count_new=False)
+
+    added_total = 0
+    for donor_raw in donor_explores:
+        donor_text = (donor_raw or "").strip()
+        if not donor_text:
+            continue
+        donor_entries, donor_is_json = _parse_explore_entries(donor_text)
+        if not donor_entries:
+            continue
+        if donor_is_json and any(item.get("style") for item in donor_entries):
+            prefer_json = True
+        added_total += _append_entries(donor_entries, count_new=True)
+
+    if not merged:
+        return base_text, 0, 0
+
+    serialized = _serialize_explore_entries(merged, prefer_json=prefer_json)
+    orig_bytes = len(base_text.encode("utf-8"))
+    new_bytes = len(serialized.encode("utf-8"))
+    if added_total == 0 and new_bytes >= orig_bytes:
+        return base_text, 0, 0
+    return serialized, added_total, max(0, orig_bytes - new_bytes)
+
+
+def _canonical_rule_explore(raw: dict[str, Any]) -> str:
+    val = _clean_value(raw.get("ruleExplore"))
+    if not isinstance(val, dict) or not val:
+        return ""
+    return json.dumps(val, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+
+
 def safe_merge_rules(
     base_rules: dict[str, Any],
     donors: list[dict[str, Any]],
     source_type: str = "book",
 ) -> tuple[dict[str, Any], list[str]]:
-    """L2 安全字段级补全：以 `base_rules` 为基准，只补齐缺失的非破坏性扩展字段。
+    """L2 安全字段级补全：以 `base_rules` 为基准，补齐缺失字段并合并兼容发现页。
 
     绝不修改 `base_rules` 已经存在的核心抓取规则（searchUrl/ruleToc/ruleContent 等），
     确保不会把一个能跑通的源合坏。
@@ -240,6 +465,7 @@ def safe_merge_rules(
     filled: list[str] = []
 
     if source_type == "book":
+        base_url = str(merged.get("bookSourceUrl") or "").strip()
         base_explore_url = str(merged.get("exploreUrl") or "").strip()
         base_rule_explore = merged.get("ruleExplore")
         base_has_explore = bool(
@@ -256,10 +482,33 @@ def safe_merge_rules(
                     and isinstance(donor_rule, dict)
                     and str(donor_rule.get("bookList") or "").strip()
                 ):
-                    merged["exploreUrl"] = donor_url
+                    merged["exploreUrl"] = compact_explore_url(donor_url, base_url=base_url)
                     merged["ruleExplore"] = copy.deepcopy(donor_rule)
                     filled.append("exploreUrl+ruleExplore")
+                    base_explore_url = merged["exploreUrl"]
+                    base_rule_explore = merged["ruleExplore"]
+                    base_has_explore = True
                     break
+
+        if base_has_explore:
+            base_explore_sig = _canonical_rule_explore(merged)
+            compatible_explores = [
+                str(donor.get("exploreUrl") or "").strip()
+                for donor in donors
+                if str(donor.get("exploreUrl") or "").strip()
+                and _canonical_rule_explore(donor) == base_explore_sig
+            ]
+            merged_explore, added_cnt, saved_bytes = merge_explore_urls(
+                base_explore_url,
+                compatible_explores,
+                base_url=base_url,
+            )
+            if merged_explore != base_explore_url:
+                merged["exploreUrl"] = merged_explore
+                if added_cnt > 0 and "exploreUrl+ruleExplore" not in filled:
+                    filled.append(f"exploreUrl(+{added_cnt}项)")
+                elif saved_bytes > 0 and "exploreUrl+ruleExplore" not in filled:
+                    filled.append(f"exploreUrl(压缩-{saved_bytes}B)")
 
         for section, safe_fields in (
             ("ruleSearch", _BOOK_SAFE_SEARCH_FIELDS),
@@ -815,10 +1064,12 @@ __all__ = [
     "RSS_CORE_FIELDS",
     "ai_merge_candidates",
     "canonicalize_source_rules",
+    "compact_explore_url",
     "compute_candidate_diff",
     "compute_candidate_quality",
     "compute_semantic_md5",
     "is_ai_merge_configured",
+    "merge_explore_urls",
     "probe_source_rules",
     "race_candidate_rules",
     "resolve_llm_merge_config",
