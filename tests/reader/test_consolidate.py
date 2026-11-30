@@ -15,6 +15,8 @@ from funread.legado.reader import (
     list_source_candidates,
     materialize_candidate_rules,
     merge_explore_to_json_array,
+    normalize_header_json,
+    normalize_search_url,
     parse_explore_to_entries,
     storage,
 )
@@ -204,3 +206,82 @@ def test_consolidate_site_builds_master_clears_deltas_and_eliminates_redundant(r
     assert res2.before_candidates == 2
     assert res2.after_candidates == 2
     assert res2.eliminated_count == 0
+
+
+def test_round2_deep_consolidators_search_url_header_explore_and_metadata(registry, db_url):
+    # 1. searchUrl: URI vs 完整 URL、无前导 `/`、默认 GET/utf-8、单引号/缩进/键序归一
+    base_url = "https://www.enread.com"
+    u1 = normalize_search_url(
+        'http://www.enread.com:80/search.php?q={{key}},{\n  "charset": "UTF-8",\n  "method": "GET"\n}',
+        base_url=base_url,
+    )
+    u2 = normalize_search_url("search.php?q={{key}}", base_url=base_url)
+    assert u1 == "/search.php?q={{key}}"
+    assert u2 == "/search.php?q={{key}}"
+
+    p1 = normalize_search_url(
+        "/modules/article/search.php,{\n  'method': 'POST',\n  'charset': 'utf-8',\n  'body': 'k={{key}}',\n}",
+        base_url=base_url,
+    )
+    p2 = normalize_search_url(
+        'https://www.enread.com/modules/article/search.php,{"body":"k={{key}}","method":"post"}',
+        base_url=base_url,
+    )
+    assert p1 == p2 == '/modules/article/search.php,{"body":"k={{key}}","method":"post"}'
+
+    # 动态 JS searchUrl 保持原样
+    js_su = "@js: '/s?q=' + key"
+    assert normalize_search_url(js_su, base_url=base_url) == js_su
+
+    # 2. header 键名大小写与尾逗号归一
+    h1, d1 = normalize_header_json('{\n  "user-agent": "Chrome/120",\n}')
+    h2, d2 = normalize_header_json('{"User-Agent":"Chrome/120"}')
+    assert h1 == h2 == '{"User-Agent":"Chrome/120"}'
+    assert d1 == d2 == {"User-Agent": "Chrome/120"}
+
+    # 3. 端到端收敛：2 条候选仅在 URI/URL、默认选项、UA 版本、checkKeyWord、废字段、
+    #    带尾逗号 exploreUrl 及 ruleExplore 展示子字段不同 -> 应 100% 收敛并淘汰多余副源！
+    cand_a = {
+        **BASE_SITE,
+        "bookSourceUrl": "http://novel.demo.com:80/",
+        "header": '{"user-agent": "Mozilla/5.0 Chrome/90"}',
+        "searchUrl": 'http://novel.demo.com/search?q={{key}},{\n  "charset": "utf-8"\n}',
+        "ruleSearch": {**BASE_SITE["ruleSearch"], "checkKeyWord": "斗破"},
+        "exploreUrl": '[{"title": "玄幻", "url": "/sort/1",},]',
+        "ruleExplore": {"bookList": "div.exp-item", "name": "a@text", "bookUrl": "a@href"},
+        "flyersoft": "legacy",
+    }
+    cand_b = {
+        **BASE_SITE,
+        "bookSourceUrl": "https://novel.demo.com:443",
+        "header": '{"User-Agent": "Mozilla/5.0 Chrome/120"}',
+        "searchUrl": "search?q={{key}}",
+        "ruleSearch": {**BASE_SITE["ruleSearch"], "checkKeyWord": "凡人"},
+        "exploreUrl": "都市::/sort/2",
+        "ruleExplore": {
+            "bookList": "div.exp-item",
+            "name": "a@text",
+            "bookUrl": "a@href",
+            "coverUrl": "img@src",
+        },
+        "customButton": "x",
+    }
+    assert registry.ingest([[cand_a, cand_b]], origin_label="collect:r2") == 1
+    uid = storage.list_source_prefs("book", database_url=db_url)[0].url_id
+
+    res = consolidate_site_candidates("book", uid, dry_run=False, database_url=db_url)
+    master = get_source_master("book", uid, database_url=db_url)
+    assert master is not None
+    assert master.master_json["bookSourceUrl"] == "https://novel.demo.com"
+    assert master.master_json["searchUrl"] == "/search?q={{key}}"
+    assert "User-Agent" in master.master_json["header"]
+    assert master.master_json["ruleSearch"]["checkKeyWord"] in ("斗破", "凡人")
+    # 带尾逗号 JSON 与 名称::URL 全部被兼容合并进主源（即使 ruleExplore.coverUrl 有差异！）
+    exp_items = json.loads(master.master_json["exploreUrl"])
+    assert len(exp_items) == 2
+    # 私有废字段已彻底剔除
+    assert "flyersoft" not in master.master_json
+    assert "customButton" not in master.master_json
+    # 两条副源因为全部字段被主源吸收，直接收敛成唯一 1 条 promoted 代表！
+    assert res.after_candidates == 1
+    assert res.eliminated_count == 1

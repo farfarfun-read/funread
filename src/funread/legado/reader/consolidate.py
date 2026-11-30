@@ -44,10 +44,34 @@ from .storage import (
 DEFAULT_CONSOLIDATE_FIELDS: tuple[str, ...] = (
     "name",
     "metadata",
+    "search_url",
+    "header",
     "explore",
     "replace_regex",
     "consensus",
 )
+
+# 第三方阅读器遗留的私有废字段（Legado 引擎不读取）
+_THIRD_PARTY_JUNK_FIELDS: frozenset[str] = frozenset(
+    {"flyersoft", "customButton", "eventListener", "serialNumber", "from"}
+)
+
+# HTTP 请求头标准大小写映射
+_CANONICAL_HEADER_NAMES: dict[str, str] = {
+    "user-agent": "User-Agent",
+    "referer": "Referer",
+    "cookie": "Cookie",
+    "origin": "Origin",
+    "accept": "Accept",
+    "accept-language": "Accept-Language",
+    "accept-encoding": "Accept-Encoding",
+    "content-type": "Content-Type",
+    "authorization": "Authorization",
+    "x-requested-with": "X-Requested-With",
+}
+
+_SEARCH_URL_OPT_SPLIT_RE = re.compile(r",\s*\{")
+_TRAILING_COMMA_RE = re.compile(r"""('(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*")|,\s*([}\]])""")
 
 # 装饰性 Emoji、象形符号、圈数字、箭头、零宽连接符等
 _EMOJI_DECOR_RE = re.compile(
@@ -152,22 +176,147 @@ def clean_source_name(raw_name: str) -> str:
     return cleaned
 
 
-def _parse_single_quoted_json_array(text: str) -> Optional[list[Any]]:
-    """安全解析 Legado 常见的单引号 JS 数组字面量（如 `[{'title':..., 'url':...}]`）。"""
-    if not text.startswith("[") or not text.endswith("]"):
-        return None
+def _strip_trailing_commas(text: str) -> str:
+    """移除 JSON / JS 对象或数组里合法字符串外的尾随逗号（如 `[...,]` / `{...,}`）。"""
+    return _TRAILING_COMMA_RE.sub(
+        lambda m: m.group(1) if m.group(1) is not None else m.group(2),
+        text,
+    )
+
+
+def _parse_lenient_json(text: str) -> tuple[Any, str]:
+    """宽松解析 JSON（支持标准 JSON、尾随逗号、单引号 JS 字面量）。"""
+    stripped = (text or "").strip()
+    if not stripped:
+        return None, "empty"
+    try:
+        return json.loads(stripped), "json"
+    except json.JSONDecodeError:
+        pass
+    no_trailing = _strip_trailing_commas(stripped)
+    try:
+        return json.loads(no_trailing), "json"
+    except json.JSONDecodeError:
+        pass
     py_like = _JS_LITERAL_TOKEN_RE.sub(
         lambda m: (
             m.group(1)
             if m.group(1) is not None
             else {"true": "True", "false": "False", "null": "None"}[m.group(2)]
         ),
-        text,
+        no_trailing,
     )
     try:
-        parsed = ast.literal_eval(py_like)
+        return ast.literal_eval(py_like), "js_literal"
     except (SyntaxError, ValueError):
+        return None, "unknown"
+
+
+def _strip_default_port(url: str) -> str:
+    """移除 URL 中的默认端口（http://...:80 与 https://...:443）。"""
+    text = (url or "").strip()
+    text = re.sub(r"^(http://[^/:?#]+):80(?=[/?#]|$)", r"\1", text, flags=re.I)
+    text = re.sub(r"^(https://[^/:?#]+):443(?=[/?#]|$)", r"\1", text, flags=re.I)
+    return text
+
+
+def _normalize_url_clean(raw_url: str) -> str:
+    return _strip_default_port(_normalize_url_identity(raw_url))
+
+
+def normalize_search_url(raw: str, *, base_url: str = "") -> str:
+    """规范化 `searchUrl`：将同源完整 URL 转为相对 URI，并规范化尾部 `,{"..."}` 选项。
+
+    动态 `@js:` / `<js>` 脚本原样保留绝不破坏。
+    """
+    text = (raw or "").strip()
+    if not text or _is_dynamic_explore_url(text):
+        return text
+
+    match = _SEARCH_URL_OPT_SPLIT_RE.search(text)
+    if match:
+        head = text[: match.start()].strip()
+        tail = text[match.end() - 1 :].strip()  # starts with '{'
+    else:
+        head = text
+        tail = ""
+
+    # 1) 同源完整 URL -> 相对 URI；无前导 `/` 的相对路径补齐 `/`
+    base_clean = _normalize_url_clean(base_url) if base_url else ""
+    base_schemeless = re.sub(r"^https?://", "", base_clean, flags=re.I).rstrip("/")
+    if head and not head.startswith("{{"):
+        head_no_port = _strip_default_port(head)
+        head_schemeless = re.sub(r"^https?://", "", head_no_port, flags=re.I)
+        if base_schemeless and head_schemeless.lower().startswith(base_schemeless.lower()):
+            rel = head_schemeless[len(base_schemeless) :]
+            if not rel or rel.startswith("/") or rel.startswith("?"):
+                head = rel or "/"
+        elif (
+            not re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", head)
+            and not head.startswith("/")
+            and not head.startswith("?")
+            and not head.startswith("@")
+        ):
+            head = f"/{head}"
+
+    if not tail:
+        return head
+
+    # 2) 规范化尾部 JSON 选项（键排序、去默认 GET / utf-8、支持单引号与尾逗号）
+    parsed, _ = _parse_lenient_json(tail)
+    if not isinstance(parsed, dict):
+        return f"{head},{tail}"
+    opt_clean: dict[str, Any] = {}
+    for k, v in parsed.items():
+        ks = str(k).strip()
+        if not ks or v in (None, "", {}):
+            continue
+        if isinstance(v, str):
+            vs = v.strip()
+            if not vs:
+                continue
+            if ks.lower() in ("method", "charset"):
+                vs = vs.lower()
+                ks = ks.lower()
+            opt_clean[ks] = vs
+        else:
+            opt_clean[ks] = v
+    if opt_clean.get("method") == "get":
+        opt_clean.pop("method", None)
+    if opt_clean.get("charset") in ("utf-8", "utf8"):
+        opt_clean.pop("charset", None)
+    if not opt_clean:
+        return head
+    opt_str = json.dumps(opt_clean, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return f"{head},{opt_str}"
+
+
+def normalize_header_json(raw: str) -> tuple[str, Optional[dict[str, str]]]:
+    """规范化 `header` JSON（统一大小写键名、去缩进）；无法解析时原样返回。"""
+    text = (raw or "").strip()
+    if not text or _is_dynamic_explore_url(text):
+        return text, None
+    parsed, _ = _parse_lenient_json(text)
+    if not isinstance(parsed, dict):
+        return text, None
+    norm: dict[str, str] = {}
+    for k, v in parsed.items():
+        ks = str(k).strip()
+        vs = str(v).strip() if v is not None else ""
+        if not ks or not vs:
+            continue
+        canonical_k = _CANONICAL_HEADER_NAMES.get(ks.lower(), ks)
+        norm[canonical_k] = vs
+    if not norm:
+        return "", {}
+    return json.dumps(norm, sort_keys=True, ensure_ascii=False, separators=(",", ":")), norm
+
+
+def _parse_single_quoted_json_array(text: str) -> Optional[list[Any]]:
+    """安全解析 Legado 常见的单引号 JS 数组字面量（如 `[{'title':..., 'url':...}]`）。"""
+    if not text.startswith("[") or not text.endswith("]"):
         return None
+    parsed, _ = _parse_lenient_json(text)
     return parsed if isinstance(parsed, list) else None
 
 
@@ -175,7 +324,7 @@ def parse_explore_to_entries(raw: str) -> tuple[Optional[list[dict[str, Any]]], 
     """将各种静态 `exploreUrl` 统一解析为标准条目列表 `(entries, kind)`。
 
     支持：
-    - 标准 JSON 数组（`kind="json"`）
+    - 标准 JSON 数组及带尾随逗号的宽松 JSON（`kind="json"`）
     - 单引号 JS 数组字面量（`kind="js_array"`）
     - 多行 `名称::URL` 及 `&&` 分隔格式（`kind="lines"`）
     - 动态 `@js:` / `<js>` 脚本返回 `(None, "dynamic")`
@@ -187,16 +336,9 @@ def parse_explore_to_entries(raw: str) -> tuple[Optional[list[dict[str, Any]]], 
         return None, "dynamic"
 
     if text.startswith("["):
-        parsed: Optional[list[Any]] = None
-        kind = "json"
-        try:
-            obj = json.loads(text)
-            if isinstance(obj, list):
-                parsed = obj
-        except json.JSONDecodeError:
-            parsed = _parse_single_quoted_json_array(text)
-            kind = "js_array"
-        if parsed is None:
+        parsed, raw_kind = _parse_lenient_json(text)
+        kind = "js_array" if raw_kind == "js_literal" else "json"
+        if not isinstance(parsed, list):
             return None, "unknown"
         entries: list[dict[str, Any]] = []
         for item in parsed:
@@ -433,11 +575,21 @@ def _consolidate_metadata(ctx: _SiteWorkContext) -> FieldConsolidationReport:
     cleared = 0
     hoisted_keys: list[str] = []
 
-    # 1. 剥离非语义元数据噪声字段（保留 enabled=True 在主源）
+    # 1. 剥离非语义元数据噪声字段 + 第三方私有废字段 + 老 2.x 扁平键归一
     for d in ctx.deltas:
         for k in list(d.keys()):
-            if k in NON_SEMANTIC_FIELDS:
+            if k in NON_SEMANTIC_FIELDS or k in _THIRD_PARTY_JUNK_FIELDS:
                 d.pop(k, None)
+                cleared += 1
+        if ctx.source_type == "book" and "ruleIntroduce" in d:
+            legacy_intro = str(d.pop("ruleIntroduce") or "").strip()
+            if legacy_intro:
+                rbi = d.get("ruleBookInfo")
+                if not isinstance(rbi, dict):
+                    d["ruleBookInfo"] = {"intro": legacy_intro}
+                elif not str(rbi.get("intro") or "").strip():
+                    rbi["intro"] = legacy_intro
+            cleared += 1
     if "enabled" not in ctx.master:
         ctx.master["enabled"] = True
 
@@ -454,7 +606,7 @@ def _consolidate_metadata(ctx: _SiteWorkContext) -> FieldConsolidationReport:
                     d.pop("bookSourceType", None)
                     cleared += 1
 
-    # 3. bookSourceUrl / sourceUrl 归一化（去尾斜杠/#tag，同 host+path 优先 https）
+    # 3. bookSourceUrl / sourceUrl 归一化（去默认端口 :80/:443、尾斜杠/#tag，同 host+path 优先 https）
     url_key = ctx.url_key
     raw_urls = [
         str(d.get(url_key) or "").strip() for d in ctx.deltas if str(d.get(url_key) or "").strip()
@@ -464,8 +616,7 @@ def _consolidate_metadata(ctx: _SiteWorkContext) -> FieldConsolidationReport:
     if raw_urls:
         norm_map: dict[str, list[str]] = {}
         for u in raw_urls:
-            norm = _normalize_url_identity(u)
-            # 去掉协议差异来聚合 http vs https
+            norm = _normalize_url_clean(u)
             schemeless = re.sub(r"^https?://", "", norm)
             norm_map.setdefault(schemeless, []).append(norm)
         best_schemeless = max(norm_map.keys(), key=lambda k: len(norm_map[k]))
@@ -478,7 +629,7 @@ def _consolidate_metadata(ctx: _SiteWorkContext) -> FieldConsolidationReport:
         canonical_schemeless = re.sub(r"^https?://", "", canonical_url)
         for d in ctx.deltas:
             u = str(d.get(url_key) or "").strip()
-            if u and re.sub(r"^https?://", "", _normalize_url_identity(u)) == canonical_schemeless:
+            if u and re.sub(r"^https?://", "", _normalize_url_clean(u)) == canonical_schemeless:
                 d.pop(url_key, None)
                 cleared += 1
 
@@ -503,12 +654,176 @@ def _consolidate_metadata(ctx: _SiteWorkContext) -> FieldConsolidationReport:
                 ctx.deltas[idx].pop("ruleReview", None)
                 cleared += 1
 
+    # 5. ruleSearch.checkKeyWord（纯测试书名，非执行字段）统一上提主源并从副源置空
+    if ctx.source_type == "book":
+        ckws: list[tuple[int, str]] = []
+        for idx, d in enumerate(ctx.deltas):
+            rs = d.get("ruleSearch")
+            if isinstance(rs, dict) and "checkKeyWord" in rs:
+                val = str(rs.get("checkKeyWord") or "").strip()
+                if val:
+                    ckws.append((idx, val))
+                else:
+                    rs.pop("checkKeyWord", None)
+                    if not rs:
+                        d.pop("ruleSearch", None)
+                    cleared += 1
+        if ckws:
+            best_kw = Counter(v for _, v in ckws).most_common(1)[0][0]
+            if not isinstance(ctx.master.get("ruleSearch"), dict):
+                ctx.master["ruleSearch"] = {}
+            ctx.master["ruleSearch"]["checkKeyWord"] = best_kw
+            ctx.consolidated_fields.add("ruleSearch.checkKeyWord")
+            hoisted_keys.append("ruleSearch.checkKeyWord")
+            for idx, _ in ckws:
+                rs = ctx.deltas[idx].get("ruleSearch")
+                if isinstance(rs, dict):
+                    rs.pop("checkKeyWord", None)
+                    if not rs:
+                        ctx.deltas[idx].pop("ruleSearch", None)
+                cleared += 1
+
     return FieldConsolidationReport(
         field="metadata",
         hoisted=bool(hoisted_keys),
         cleared_candidates=cleared,
         detail=f"归一并上提 {', '.join(hoisted_keys) or '基础元数据'}（清理 {cleared} 处）",
     )
+
+
+def _consolidate_search_url(ctx: _SiteWorkContext) -> FieldConsolidationReport:
+    """将 `searchUrl` 统一为相对 URI 并规范化尾部 `,{"..."}` 选项，一致即上提主源并置空副源。"""
+    if ctx.source_type != "book":
+        return FieldConsolidationReport(field="search_url", hoisted=False, cleared_candidates=0)
+
+    base_url = ctx.base_url
+    norm_vals: list[tuple[int, str]] = []
+    master_su = str(ctx.master.get("searchUrl") or "").strip()
+    if master_su:
+        master_su = normalize_search_url(master_su, base_url=base_url)
+        ctx.master["searchUrl"] = master_su
+
+    for idx, d in enumerate(ctx.deltas):
+        raw_su = str(d.get("searchUrl") or "").strip()
+        if not raw_su:
+            if "searchUrl" in d:
+                d.pop("searchUrl", None)
+            continue
+        norm = normalize_search_url(raw_su, base_url=base_url)
+        d["searchUrl"] = norm
+        norm_vals.append((idx, norm))
+
+    if not norm_vals:
+        return FieldConsolidationReport(field="search_url", hoisted=False, cleared_candidates=0)
+
+    uniq = {v for _, v in norm_vals}
+    if master_su:
+        uniq.add(master_su)
+    if len(uniq) == 1:
+        canonical_su = next(iter(uniq))
+        ctx.master["searchUrl"] = canonical_su
+        ctx.consolidated_fields.add("searchUrl")
+        cleared = 0
+        for idx, _ in norm_vals:
+            ctx.deltas[idx].pop("searchUrl", None)
+            cleared += 1
+        return FieldConsolidationReport(
+            field="search_url",
+            hoisted=True,
+            cleared_candidates=cleared,
+            detail=f"URI 与选项归一后全站一致，上提主源并置空 {cleared} 条副源 searchUrl",
+        )
+
+    # 即使仍有多种不同搜索接口（如 GET vs POST），与主源一致的副源仍可置空
+    cleared = 0
+    if master_su:
+        for idx, val in norm_vals:
+            if val == master_su:
+                ctx.deltas[idx].pop("searchUrl", None)
+                cleared += 1
+    return FieldConsolidationReport(
+        field="search_url",
+        hoisted=bool(master_su),
+        cleared_candidates=cleared,
+        detail=f"已规范化为相对 URI 与紧凑选项（剩余 {len(uniq)} 种搜索接口差异）",
+    )
+
+
+def _consolidate_header(ctx: _SiteWorkContext) -> FieldConsolidationReport:
+    """规范化 `header` JSON 键名大小写与空格；纯 User-Agent 差异自动归一上提主源。"""
+    parsed_list: list[tuple[int, str, Optional[dict[str, str]]]] = []
+    master_raw = str(ctx.master.get("header") or "").strip()
+    master_norm, master_dict = normalize_header_json(master_raw) if master_raw else ("", None)
+    if master_norm:
+        ctx.master["header"] = master_norm
+
+    for idx, d in enumerate(ctx.deltas):
+        raw_h = str(d.get("header") or "").strip()
+        if not raw_h:
+            if "header" in d:
+                d.pop("header", None)
+            continue
+        norm_s, norm_d = normalize_header_json(raw_h)
+        if not norm_s:
+            d.pop("header", None)
+            continue
+        d["header"] = norm_s
+        parsed_list.append((idx, norm_s, norm_d))
+
+    if not parsed_list:
+        return FieldConsolidationReport(field="header", hoisted=False, cleared_candidates=0)
+
+    # 1) 规范化后全站完全一致
+    uniq_strs = {s for _, s, _ in parsed_list}
+    if master_norm:
+        uniq_strs.add(master_norm)
+    if len(uniq_strs) == 1:
+        val = next(iter(uniq_strs))
+        ctx.master["header"] = val
+        ctx.consolidated_fields.add("header")
+        for idx, _, _ in parsed_list:
+            ctx.deltas[idx].pop("header", None)
+        return FieldConsolidationReport(
+            field="header",
+            hoisted=True,
+            cleared_candidates=len(parsed_list),
+            detail=f"请求头规范化后全站一致，上提主源并置空 {len(parsed_list)} 条副源",
+        )
+
+    # 2) 所有 header 都仅含 User-Agent（无 Cookie/Referer/Authorization 等功能头）-> 投票收敛为统一 UA
+    all_dicts = [nd for _, _, nd in parsed_list]
+    if master_dict is not None:
+        all_dicts.append(master_dict)
+    if all(isinstance(nd, dict) and set(nd.keys()) <= {"User-Agent"} for nd in all_dicts):
+        best_hdr = Counter(s for _, s, _ in parsed_list).most_common(1)[0][0]
+        ctx.master["header"] = best_hdr
+        ctx.consolidated_fields.add("header")
+        for idx, _, _ in parsed_list:
+            ctx.deltas[idx].pop("header", None)
+        return FieldConsolidationReport(
+            field="header",
+            hoisted=True,
+            cleared_candidates=len(parsed_list),
+            detail=f"仅 User-Agent 版本差异，统一主源 UA 并置空 {len(parsed_list)} 条副源 header",
+        )
+
+    return FieldConsolidationReport(
+        field="header",
+        hoisted=False,
+        cleared_candidates=0,
+        detail="含不同功能性请求头（Cookie/Referer 等），保留在各副源中",
+    )
+
+
+def _rule_explore_core_sig(re_dict: Any) -> str:
+    """提取 `ruleExplore` 的核心抓取键 `(bookList, bookUrl)` 签名，忽略展示子字段差异。"""
+    if not isinstance(re_dict, dict):
+        return ""
+    bl = str(re_dict.get("bookList") or "").strip()
+    bu = str(re_dict.get("bookUrl") or "").strip()
+    if not bl and not bu:
+        return ""
+    return f"{bl}\n{bu}"
 
 
 def _consolidate_explore(ctx: _SiteWorkContext) -> tuple[FieldConsolidationReport, int]:
@@ -526,35 +841,43 @@ def _consolidate_explore(ctx: _SiteWorkContext) -> tuple[FieldConsolidationRepor
             sig_score[msig] = (1, 1)
 
         cand_re_sigs: list[str] = []
+        cand_core_sigs: list[str] = []
         for idx, d in enumerate(ctx.deltas):
             re_val = d.get("ruleExplore")
             cleaned_re = _clean_value(re_val) if isinstance(re_val, dict) else {}
             if cleaned_re:
                 sig = _canonical_json(cleaned_re)
                 cand_re_sigs.append(sig)
+                cand_core_sigs.append(_rule_explore_core_sig(cleaned_re))
                 sig_to_rule.setdefault(sig, cleaned_re)
                 prev_cnt, prev_best = sig_score.get(sig, (0, 0))
                 is_strong = 1 if ctx.priorities[idx][0] == 0 or ctx.priorities[idx][1] == 0 else 0
                 sig_score[sig] = (prev_cnt + 1, max(prev_best, is_strong))
             else:
                 cand_re_sigs.append("")
+                cand_core_sigs.append("")
 
         dominant_re_sig = ""
+        dominant_core_sig = ""
         if sig_score:
             dominant_re_sig = max(
                 sig_score.keys(), key=lambda s: (sig_score[s][1], sig_score[s][0])
             )
             ctx.master["ruleExplore"] = sig_to_rule[dominant_re_sig]
+            dominant_core_sig = _rule_explore_core_sig(sig_to_rule[dominant_re_sig])
             ctx.consolidated_fields.add("ruleExplore")
 
-        # 收集与主导 ruleExplore 兼容的副源 exploreUrl（相同 ruleExplore 或副源未单独覆盖 ruleExplore）
+        # 收集与主导 ruleExplore 核心（bookList + bookUrl）兼容的副源 exploreUrl
         compat_indices: list[int] = []
         compat_explores: list[str] = []
         master_exp = str(ctx.master.get(exp_key) or "").strip()
         if master_exp:
             compat_explores.append(master_exp)
         for idx, d in enumerate(ctx.deltas):
-            if cand_re_sigs[idx] in ("", dominant_re_sig):
+            is_compat = cand_re_sigs[idx] in ("", dominant_re_sig) or (
+                bool(dominant_core_sig) and cand_core_sigs[idx] == dominant_core_sig
+            )
+            if is_compat:
                 compat_indices.append(idx)
                 exp_val = str(d.get(exp_key) or "").strip()
                 if exp_val:
@@ -877,6 +1200,8 @@ def _consolidate_consensus(ctx: _SiteWorkContext) -> FieldConsolidationReport:
 FIELD_CONSOLIDATORS: dict[str, Callable[[_SiteWorkContext], Any]] = {
     "name": _consolidate_name,
     "metadata": _consolidate_metadata,
+    "search_url": _consolidate_search_url,
+    "header": _consolidate_header,
     "explore": _consolidate_explore,
     "replace_regex": _consolidate_replace_regex,
     "consensus": _consolidate_consensus,
@@ -1098,5 +1423,7 @@ __all__ = [
     "consolidate_site_candidates",
     "materialize_candidate_rules",
     "merge_explore_to_json_array",
+    "normalize_header_json",
+    "normalize_search_url",
     "parse_explore_to_entries",
 ]

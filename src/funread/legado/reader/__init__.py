@@ -14,6 +14,8 @@ from .consolidate import (
     consolidate_site_candidates,
     materialize_candidate_rules,
     merge_explore_to_json_array,
+    normalize_header_json,
+    normalize_search_url,
     parse_explore_to_entries,
 )
 from .matching import ChapterMatch, match_chapter, match_chapter_in, normalize_chapter_name
@@ -181,6 +183,8 @@ __all__ = [
     "merge_explore_to_json_array",
     "merge_explore_urls",
     "normalize_chapter_name",
+    "normalize_header_json",
+    "normalize_search_url",
     "parse_explore_to_entries",
     "probe_source_rules",
     "promote_source_rules",
