@@ -67,9 +67,7 @@ def sanitize_json_value(value: Any) -> Any:
     """
     if isinstance(value, str):
         return (
-            _INVALID_JSON_TEXT_RE.sub("", value)
-            if _INVALID_JSON_TEXT_RE.search(value)
-            else value
+            _INVALID_JSON_TEXT_RE.sub("", value) if _INVALID_JSON_TEXT_RE.search(value) else value
         )
     if isinstance(value, dict):
         return {
