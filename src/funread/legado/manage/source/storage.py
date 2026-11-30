@@ -33,6 +33,18 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sess
 
 from funread.base.config import is_sqlite_url, resolve_database_url
 
+from .yckceo import (
+    YCKCEO_DEFAULT_BACKOFF_BASE,
+    YCKCEO_DEFAULT_INTERVAL,
+    YCKCEO_DEFAULT_RETRIES,
+    YCKCEO_DEFAULT_WORKERS,
+    HostPacer,
+    YckceoIndexPage,
+    discover_yckceo_plan,
+    fetch_yckceo_index_page,
+    parse_yckceo_template,
+)
+
 logger = getLogger("funread")
 MAX_SOURCE_LIST_BYTES = 16 * 1024 * 1024
 
@@ -536,54 +548,65 @@ def collect_incremental_source_list(
     history_limit: int = 200,
     max_new_ids: int = 500,
     max_consecutive_misses: int = 30,
-    max_workers: int = 2,
+    max_workers: int | None = None,
     timeout: int = 30,
-    max_retries: int = 2,
-    retry_backoff_base: float = 0.6,
+    max_retries: int | None = None,
+    retry_backoff_base: float | None = None,
     request_interval: float | None = None,
     max_consecutive_errors: int = 12,
     download_fn: Callable[[str, int], Any] | None = None,
+    index_fetch_fn: Callable[[int], YckceoIndexPage] | None = None,
     on_batch: Callable[[list[Any], int, int | None], None] | None = None,
     on_progress: Callable[[int, int, str], None] | None = None,
 ) -> IncrementalCollectResult:
     """Two-phase collector for `{id}` incrementing source-list templates.
 
+    For `yckceo.com` templates (``shuyuan``, ``shuyuans``, ``rss``, ``rsss``),
+    automatically discovers exact live IDs from the site's paginated index pages
+    first (skipping deleted IDs completely) and applies polite anti-CC pacing
+    and cooldown backoff.
+
     Phase 1 (incremental frontier, runs first when enabled):
-        Probes upward from ``record.increment_stop`` (``stop, stop+1, ...``) and
-        stops early after ``max_consecutive_misses`` consecutive empty/missing IDs
-        or ``max_new_ids`` total probes. Advances ``new_stop = max_valid_id + 1``
-        whenever higher valid IDs are discovered.
+        Collects live IDs ``>= record.increment_stop`` and advances
+        ``new_stop = max_valid_id + 1`` whenever higher valid IDs are found.
 
     Phase 2 (reverse history backfill, runs after Phase 1 when enabled):
         Sweeps downward from ``record.increment_cursor`` (or ``original_stop`` on
         the first run) toward ``record.increment_start``, processing at most
         ``history_limit`` IDs per run (``<= 0`` means full remaining range).
-
-    Resilience guarantees:
-        - Distinguishes missing/deleted IDs (HTTP 404/410, non-JSON empty pages)
-          from real errors (HTTP 429/5xx, timeouts, connection resets, SSRF/Fake-IP).
-        - Retries transient errors with exponential backoff using a pooled HTTP session.
-        - Never advances ``increment_cursor`` past errored IDs in a chunk, and
-          trips a circuit breaker after ``max_consecutive_errors`` so failing
-          networks/proxies surface the exact error instead of silently skipping data.
     """
     start = record.increment_start
     stop = record.increment_stop
     if start is None or stop is None or start >= stop or "{id}" not in record.url:
         raise ValueError("incrementing sources require {id} and a valid start/stop range")
 
-    workers = max(1, min(16, int(max_workers)))
+    yckceo_template = parse_yckceo_template(record.url)
+    use_yckceo_index = yckceo_template is not None and (
+        index_fetch_fn is not None or download_fn is None
+    )
+
+    if use_yckceo_index:
+        default_workers = YCKCEO_DEFAULT_WORKERS
+        default_retries = YCKCEO_DEFAULT_RETRIES
+        default_backoff = YCKCEO_DEFAULT_BACKOFF_BASE
+        default_interval = 0.0 if download_fn is not None else YCKCEO_DEFAULT_INTERVAL
+    else:
+        default_workers = 2
+        default_retries = 2
+        default_backoff = 0.6
+        default_interval = 0.0 if download_fn is not None else 0.08
+
+    workers = max(1, min(16, int(default_workers if max_workers is None else max_workers)))
     max_misses = max(1, int(max_consecutive_misses))
     new_budget = max(0, int(max_new_ids))
     hist_limit = int(history_limit)
-    retries = max(0, int(max_retries))
-    backoff_base = max(0.0, float(retry_backoff_base))
-    err_limit = max(1, int(max_consecutive_errors))
-    pacing = (
-        0.0
-        if request_interval is None and download_fn is not None
-        else max(0.0, 0.08 if request_interval is None else float(request_interval))
+    retries = max(0, int(default_retries if max_retries is None else max_retries))
+    backoff_base = max(
+        0.0, float(default_backoff if retry_backoff_base is None else retry_backoff_base)
     )
+    err_limit = max(1, int(max_consecutive_errors))
+    pacing = max(0.0, float(default_interval if request_interval is None else request_interval))
+    pacer = HostPacer(pacing)
 
     original_stop = int(stop)
     start_id = int(start)
@@ -595,7 +618,7 @@ def collect_incremental_source_list(
     http_session: requests.Session | None = None
     validated_hosts: set[tuple[str, str, int | None]] | None = None
     validate_lock: Any = None
-    if download_fn is None:
+    if download_fn is None or (use_yckceo_index and index_fetch_fn is None):
         http_session = requests.Session()
         http_session.headers.update(_DEFAULT_FETCH_HEADERS)
         adapter = HTTPAdapter(pool_connections=workers + 2, pool_maxsize=workers + 2)
@@ -617,10 +640,9 @@ def collect_incremental_source_list(
 
     def _fetch_one(sid: int) -> tuple[int, Literal["hit", "missing", "error"], Any | None, str]:
         url = record.url.replace("{id}", str(sid))
-        if pacing > 0:
-            time.sleep(pacing)
         attempt = 0
         while True:
+            pacer.wait()
             try:
                 payload = _call_fetch(url)
             except Exception as exc:
@@ -677,144 +699,328 @@ def collect_incremental_source_list(
         ThreadPoolExecutor(max_workers=workers) if workers > 1 else None
     )
     try:
-        # ---- Phase 1: Incremental frontier (probe upward from original_stop) ----
-        if run_incremental:
-            probe_id = original_stop
-            consecutive_misses = 0
-            consecutive_errors = 0
-            inc_chunk_size = 1 if workers == 1 else workers * 2
-            est_phase1_total = max(1, min(new_budget, max_misses * 2) + planned_history)
+        # ---- Fast Path: YckCeo index-page live-ID discovery (zero deleted-ID probes!) ----
+        if use_yckceo_index and yckceo_template is not None:
 
-            while (
-                new_probed < new_budget
-                and consecutive_misses < max_misses
-                and consecutive_errors < err_limit
-            ):
-                step = min(
-                    inc_chunk_size,
-                    new_budget - new_probed,
-                    max_misses - consecutive_misses,
-                    err_limit - consecutive_errors,
+            def _fetch_index_page(page_num: int) -> YckceoIndexPage:
+                if index_fetch_fn is not None:
+                    return index_fetch_fn(page_num)
+                return fetch_yckceo_index_page(
+                    yckceo_template,
+                    page_num,
+                    timeout=timeout,
+                    session=http_session,
+                    pacer=pacer,
+                    max_retries=retries,
+                    backoff_base=backoff_base,
+                    validate_fn=lambda u: _validate_public_url_cached(
+                        u, validated_hosts=validated_hosts, lock=validate_lock
+                    ),
+                    headers=_DEFAULT_FETCH_HEADERS,
                 )
-                chunk_ids = list(range(probe_id, probe_id + step))
-                probe_id += step
 
-                batch_payloads: list[Any] = []
-                prev_stop = new_stop
-                for sid, kind, payload, err_msg in _fetch_chunk(chunk_ids, executor):
-                    new_probed += 1
-                    if kind == "hit" and payload is not None:
-                        consecutive_misses = 0
-                        consecutive_errors = 0
-                        new_hits += 1
-                        new_items += max(0, count_source_items(payload))
-                        batch_payloads.append(payload)
-                        if sid + 1 > new_stop:
-                            new_stop = sid + 1
-                    elif kind == "error":
-                        new_errors += 1
-                        consecutive_errors += 1
-                        _record_error(err_msg)
-                        if consecutive_errors >= err_limit:
-                            aborted_by_errors = True
-                            break
-                    else:
-                        consecutive_errors = 0
-                        consecutive_misses += 1
-                        if consecutive_misses >= max_misses:
-                            break
-
-                if on_batch is not None and (batch_payloads or new_stop != prev_stop):
-                    on_batch(batch_payloads, new_stop, current_cursor)
-
-                if on_progress is not None:
-                    est_total = max(est_phase1_total, new_probed + planned_history)
-                    detail = (
-                        f"阶段 1 增量追新：已探测 {new_probed}，命中 {new_hits}（{new_items} 条，"
-                        f"上界 {new_stop}，连续空洞 {consecutive_misses}/{max_misses}）"
-                        f"{_error_suffix()}"
-                    )
-                    on_progress(new_probed, est_total, detail)
-
-        # ---- Phase 2: Reverse history backfill (sweep downward toward start_id) ----
-        if run_history and not aborted_by_errors:
-            if history_start_cursor <= start_id:
-                current_cursor = start_id
-                history_done = True
-            else:
-                target_low = (
-                    start_id
-                    if hist_limit <= 0
-                    else max(start_id, history_start_cursor - hist_limit)
+            try:
+                plan = discover_yckceo_plan(
+                    yckceo_template,
+                    start_id=start_id,
+                    original_stop=original_stop,
+                    history_start_cursor=history_start_cursor,
+                    run_incremental=run_incremental,
+                    run_history=run_history,
+                    history_limit=hist_limit,
+                    max_new_ids=new_budget,
+                    fetch_page_fn=_fetch_index_page,
+                    on_progress=on_progress,
                 )
-                history_ids = list(range(history_start_cursor - 1, target_low - 1, -1))
-                hist_chunk_size = max(workers * 4, 8)
-                total_steps = max(1, new_probed + len(history_ids))
+            except Exception as exc:
+                _, _, err_summary = _classify_fetch_error(exc)
+                _record_error(f"列表页获取失败：{err_summary}")
+                logger.warning(f"YckCeo index discovery failed for {record.url}: {exc}")
+                return IncrementalCollectResult(
+                    new_probed=0,
+                    new_hits=0,
+                    new_items=0,
+                    history_probed=0,
+                    history_hits=0,
+                    history_items=0,
+                    original_stop=original_stop,
+                    new_stop=new_stop,
+                    new_cursor=current_cursor,
+                    history_done=False,
+                    new_errors=1,
+                    history_errors=0,
+                    aborted_by_errors=True,
+                    sample_errors=tuple(sample_errors),
+                )
+
+            total_steps = max(1, len(plan.new_ids) + len(plan.history_ids))
+            chunk_size = max(workers * 4, 8)
+
+            # Phase 1: fetch discovered live incremental IDs
+            if run_incremental and plan.new_ids:
                 consecutive_errors = 0
-                safe_cursor = history_start_cursor
-
-                for offset in range(0, len(history_ids), hist_chunk_size):
-                    chunk_ids = history_ids[offset : offset + hist_chunk_size]
-                    batch_payloads = []
-                    had_error_in_chunk = False
+                for offset in range(0, len(plan.new_ids), chunk_size):
+                    chunk_ids = list(plan.new_ids[offset : offset + chunk_size])
+                    batch_payloads: list[Any] = []
+                    prev_stop = new_stop
                     for sid, kind, payload, err_msg in _fetch_chunk(chunk_ids, executor):
-                        history_probed += 1
+                        new_probed += 1
                         if kind == "hit" and payload is not None:
                             consecutive_errors = 0
-                            history_hits += 1
-                            history_items += max(0, count_source_items(payload))
+                            new_hits += 1
+                            new_items += max(0, count_source_items(payload))
                             batch_payloads.append(payload)
-                            if not had_error_in_chunk:
-                                safe_cursor = sid
+                            if sid + 1 > new_stop:
+                                new_stop = sid + 1
                         elif kind == "error":
-                            had_error_in_chunk = True
-                            history_errors += 1
+                            new_errors += 1
                             consecutive_errors += 1
                             _record_error(err_msg)
+                            if consecutive_errors >= err_limit:
+                                aborted_by_errors = True
+                                break
                         else:
                             consecutive_errors = 0
-                            if not had_error_in_chunk:
-                                safe_cursor = sid
 
-                    # Only advance cursor through the contiguous error-free prefix so failed
-                    # IDs are never silently skipped and will be retried on the next run.
-                    if not had_error_in_chunk:
-                        current_cursor = chunk_ids[-1]
-                    elif safe_cursor < history_start_cursor:
-                        current_cursor = safe_cursor
-
-                    if on_batch is not None and (
-                        batch_payloads or current_cursor != history_start_cursor
-                    ):
+                    if on_batch is not None and (batch_payloads or new_stop != prev_stop):
                         on_batch(batch_payloads, new_stop, current_cursor)
 
                     if on_progress is not None:
-                        prefix = (
-                            f"阶段 1 增量命中 {new_hits}（上界 {new_stop}） · "
-                            if run_incremental
-                            else ""
-                        )
-                        cursor_display = (
-                            current_cursor if current_cursor is not None else history_start_cursor
-                        )
                         detail = (
-                            f"{prefix}阶段 2 历史回刷：{history_probed}/{len(history_ids)}，"
-                            f"命中 {history_hits}（{history_items} 条，游标 {cursor_display} → {start_id}）"
-                            f"{_error_suffix()}"
+                            f"阶段 1 增量追新（列表页发现 {len(plan.new_ids)} 个存活 ID）："
+                            f"{new_probed}/{len(plan.new_ids)}，命中 {new_hits}（{new_items} 条，"
+                            f"上界 {new_stop}）{_error_suffix()}"
                         )
-                        on_progress(new_probed + history_probed, total_steps, detail)
+                        on_progress(new_probed, total_steps, detail)
 
-                    if consecutive_errors >= err_limit:
-                        aborted_by_errors = True
+                    if aborted_by_errors:
                         break
 
-                history_done = (
-                    not aborted_by_errors
-                    and current_cursor is not None
-                    and current_cursor <= start_id
-                )
+            # Phase 2: fetch discovered live history IDs in descending order
+            if run_history and not aborted_by_errors:
+                if history_start_cursor <= start_id:
+                    current_cursor = start_id
+                    history_done = True
+                elif not plan.history_ids:
+                    if plan.reached_end_of_history:
+                        current_cursor = start_id
+                        history_done = True
+                    else:
+                        history_done = False
+                else:
+                    consecutive_errors = 0
+                    safe_cursor = history_start_cursor
+                    for offset in range(0, len(plan.history_ids), chunk_size):
+                        chunk_ids = list(plan.history_ids[offset : offset + chunk_size])
+                        batch_payloads = []
+                        had_error_in_chunk = False
+                        for sid, kind, payload, err_msg in _fetch_chunk(chunk_ids, executor):
+                            history_probed += 1
+                            if kind == "hit" and payload is not None:
+                                consecutive_errors = 0
+                                history_hits += 1
+                                history_items += max(0, count_source_items(payload))
+                                batch_payloads.append(payload)
+                                if not had_error_in_chunk:
+                                    safe_cursor = sid
+                            elif kind == "error":
+                                had_error_in_chunk = True
+                                history_errors += 1
+                                consecutive_errors += 1
+                                _record_error(err_msg)
+                            else:
+                                consecutive_errors = 0
+                                if not had_error_in_chunk:
+                                    safe_cursor = sid
+
+                        if not had_error_in_chunk:
+                            current_cursor = chunk_ids[-1]
+                        elif safe_cursor < history_start_cursor:
+                            current_cursor = safe_cursor
+
+                        if on_batch is not None and (
+                            batch_payloads or current_cursor != history_start_cursor
+                        ):
+                            on_batch(batch_payloads, new_stop, current_cursor)
+
+                        if on_progress is not None:
+                            prefix = (
+                                f"阶段 1 增量命中 {new_hits}（上界 {new_stop}） · "
+                                if run_incremental
+                                else ""
+                            )
+                            cursor_display = (
+                                current_cursor
+                                if current_cursor is not None
+                                else history_start_cursor
+                            )
+                            detail = (
+                                f"{prefix}阶段 2 历史回刷（列表页存活 ID）："
+                                f"{history_probed}/{len(plan.history_ids)}，"
+                                f"命中 {history_hits}（{history_items} 条，游标 {cursor_display} → {start_id}）"
+                                f"{_error_suffix()}"
+                            )
+                            on_progress(new_probed + history_probed, total_steps, detail)
+
+                        if consecutive_errors >= err_limit:
+                            aborted_by_errors = True
+                            break
+
+                    if (
+                        not aborted_by_errors
+                        and history_errors == 0
+                        and plan.reached_end_of_history
+                    ):
+                        current_cursor = start_id
+                        history_done = True
+                    else:
+                        history_done = (
+                            not aborted_by_errors
+                            and current_cursor is not None
+                            and current_cursor <= start_id
+                        )
+            else:
+                history_done = current_cursor is not None and current_cursor <= start_id
         else:
-            history_done = current_cursor is not None and current_cursor <= start_id
+            # ---- Generic Path: blind probing for arbitrary `{id}` templates ----
+            # Phase 1: Incremental frontier (probe upward from original_stop)
+            if run_incremental:
+                probe_id = original_stop
+                consecutive_misses = 0
+                consecutive_errors = 0
+                inc_chunk_size = 1 if workers == 1 else workers * 2
+                est_phase1_total = max(1, min(new_budget, max_misses * 2) + planned_history)
+
+                while (
+                    new_probed < new_budget
+                    and consecutive_misses < max_misses
+                    and consecutive_errors < err_limit
+                ):
+                    step = min(
+                        inc_chunk_size,
+                        new_budget - new_probed,
+                        max_misses - consecutive_misses,
+                        err_limit - consecutive_errors,
+                    )
+                    chunk_ids = list(range(probe_id, probe_id + step))
+                    probe_id += step
+
+                    batch_payloads = []
+                    prev_stop = new_stop
+                    for sid, kind, payload, err_msg in _fetch_chunk(chunk_ids, executor):
+                        new_probed += 1
+                        if kind == "hit" and payload is not None:
+                            consecutive_misses = 0
+                            consecutive_errors = 0
+                            new_hits += 1
+                            new_items += max(0, count_source_items(payload))
+                            batch_payloads.append(payload)
+                            if sid + 1 > new_stop:
+                                new_stop = sid + 1
+                        elif kind == "error":
+                            new_errors += 1
+                            consecutive_errors += 1
+                            _record_error(err_msg)
+                            if consecutive_errors >= err_limit:
+                                aborted_by_errors = True
+                                break
+                        else:
+                            consecutive_errors = 0
+                            consecutive_misses += 1
+                            if consecutive_misses >= max_misses:
+                                break
+
+                    if on_batch is not None and (batch_payloads or new_stop != prev_stop):
+                        on_batch(batch_payloads, new_stop, current_cursor)
+
+                    if on_progress is not None:
+                        est_total = max(est_phase1_total, new_probed + planned_history)
+                        detail = (
+                            f"阶段 1 增量追新：已探测 {new_probed}，命中 {new_hits}（{new_items} 条，"
+                            f"上界 {new_stop}，连续空洞 {consecutive_misses}/{max_misses}）"
+                            f"{_error_suffix()}"
+                        )
+                        on_progress(new_probed, est_total, detail)
+
+            # Phase 2: Reverse history backfill (sweep downward toward start_id)
+            if run_history and not aborted_by_errors:
+                if history_start_cursor <= start_id:
+                    current_cursor = start_id
+                    history_done = True
+                else:
+                    target_low = (
+                        start_id
+                        if hist_limit <= 0
+                        else max(start_id, history_start_cursor - hist_limit)
+                    )
+                    history_ids = list(range(history_start_cursor - 1, target_low - 1, -1))
+                    hist_chunk_size = max(workers * 4, 8)
+                    total_steps = max(1, new_probed + len(history_ids))
+                    consecutive_errors = 0
+                    safe_cursor = history_start_cursor
+
+                    for offset in range(0, len(history_ids), hist_chunk_size):
+                        chunk_ids = history_ids[offset : offset + hist_chunk_size]
+                        batch_payloads = []
+                        had_error_in_chunk = False
+                        for sid, kind, payload, err_msg in _fetch_chunk(chunk_ids, executor):
+                            history_probed += 1
+                            if kind == "hit" and payload is not None:
+                                consecutive_errors = 0
+                                history_hits += 1
+                                history_items += max(0, count_source_items(payload))
+                                batch_payloads.append(payload)
+                                if not had_error_in_chunk:
+                                    safe_cursor = sid
+                            elif kind == "error":
+                                had_error_in_chunk = True
+                                history_errors += 1
+                                consecutive_errors += 1
+                                _record_error(err_msg)
+                            else:
+                                consecutive_errors = 0
+                                if not had_error_in_chunk:
+                                    safe_cursor = sid
+
+                        if not had_error_in_chunk:
+                            current_cursor = chunk_ids[-1]
+                        elif safe_cursor < history_start_cursor:
+                            current_cursor = safe_cursor
+
+                        if on_batch is not None and (
+                            batch_payloads or current_cursor != history_start_cursor
+                        ):
+                            on_batch(batch_payloads, new_stop, current_cursor)
+
+                        if on_progress is not None:
+                            prefix = (
+                                f"阶段 1 增量命中 {new_hits}（上界 {new_stop}） · "
+                                if run_incremental
+                                else ""
+                            )
+                            cursor_display = (
+                                current_cursor
+                                if current_cursor is not None
+                                else history_start_cursor
+                            )
+                            detail = (
+                                f"{prefix}阶段 2 历史回刷：{history_probed}/{len(history_ids)}，"
+                                f"命中 {history_hits}（{history_items} 条，游标 {cursor_display} → {start_id}）"
+                                f"{_error_suffix()}"
+                            )
+                            on_progress(new_probed + history_probed, total_steps, detail)
+
+                        if consecutive_errors >= err_limit:
+                            aborted_by_errors = True
+                            break
+
+                    history_done = (
+                        not aborted_by_errors
+                        and current_cursor is not None
+                        and current_cursor <= start_id
+                    )
+            else:
+                history_done = current_cursor is not None and current_cursor <= start_id
     finally:
         if executor is not None:
             executor.shutdown(wait=True)

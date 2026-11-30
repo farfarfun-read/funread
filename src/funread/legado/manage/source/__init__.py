@@ -31,6 +31,15 @@ from .storage import (
     upsert_source_list_record,
 )
 from .sync import SyncLocalSourceRecordsTask
+from .yckceo import (
+    YckceoDiscoveryPlan,
+    YckceoIndexPage,
+    YckceoTemplate,
+    discover_yckceo_plan,
+    fetch_yckceo_index_page,
+    parse_yckceo_index_html,
+    parse_yckceo_template,
+)
 
 __all__ = [
     "CheckSourceStatusTask",
@@ -48,10 +57,15 @@ __all__ = [
     "SourceMergeRunner",
     "SourceStatusCheckRunner",
     "SyncLocalSourceRecordsTask",
+    "YckceoDiscoveryPlan",
+    "YckceoIndexPage",
+    "YckceoTemplate",
     "add_source_detail_url",
     "add_source_detail_urls_batch",
     "add_source_list_url",
     "collect_incremental_source_list",
+    "discover_yckceo_plan",
+    "fetch_yckceo_index_page",
     "get_session_factory",
     "init_source_db",
     "is_incremental_source",
@@ -60,6 +74,8 @@ __all__ = [
     "load_source_index_map",
     "load_source_detail_url_map",
     "load_source_detail_status_map",
+    "parse_yckceo_index_html",
+    "parse_yckceo_template",
     "replace_source_detail_records",
     "replace_source_index_records",
     "upsert_source_index_records",
