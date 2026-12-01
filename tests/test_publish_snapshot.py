@@ -347,3 +347,30 @@ def test_github_publisher_atomic_single_commit_via_git_data_api(tmp_path: Path, 
     uploaded_paths = {e["path"] for e in tree_entries if e["sha"] is not None}
     assert uploaded_paths == {"dist/book/all/part-001.json", "dist/manifest.json"}
     assert deleted_paths == {"dist/book/all/part-099.json", "funread/legado/old.json"}
+
+
+def test_publish_default_part_limits_and_byte_capped_ranks(tmp_path: Path):
+    from funread.legado.manage.publish import DEFAULT_PART_MAX_BYTES, DEFAULT_PART_MAX_ITEMS
+
+    assert DEFAULT_PART_MAX_ITEMS == 1000
+    assert DEFAULT_PART_MAX_BYTES == 5_000_000
+
+    db_url = _seed_pool(tmp_path)
+    cfg = PublishConfig(repo="farfarfun-read/funread-cache", branch="master", dist_dir="dist")
+    # 故意设置极小字节上限（500 B）与较大条数上限（1000），验证按字节切分且 rank 连续
+    bundle = build_publish_snapshot(
+        database_url=db_url,
+        publish_config=cfg,
+        max_items_per_part=1000,
+        max_bytes_per_part=500,
+    )
+    book_all = next(b for b in bundle.manifest["buckets"] if b["key"] == "book_all")
+    assert book_all["part_count"] >= 2
+    seen = 0
+    for part in book_all["parts"]:
+        assert part["size"] < 500 or part["count"] == 1
+        start = seen + 1
+        end = seen + part["count"]
+        assert f"#{start}–#{end}" in part["summary"]
+        seen = end
+    assert seen == book_all["source_count"]

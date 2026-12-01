@@ -28,8 +28,8 @@ DEFAULT_PUBLISH_REPO = "farfarfun-read/funread-cache"
 DEFAULT_PUBLISH_BRANCH = "master"
 DEFAULT_DIST_DIR = "dist"
 ENTRY_SCHEMA_VERSION = 2
-DEFAULT_PART_MAX_ITEMS = 500
-DEFAULT_PART_MAX_BYTES = 8_000_000  # 8 MB（匹配 500~2000 条单片，远低于 GitHub/jsDelivr 限制）
+DEFAULT_PART_MAX_ITEMS = 1000
+DEFAULT_PART_MAX_BYTES = 5_000_000  # < 5 MB（默认 1000 条/片、上限 2000 条且单分片严格小于 5 MB）
 
 
 @dataclass(frozen=True)
@@ -342,10 +342,12 @@ def _split_into_parts(
         item_bytes = len(
             json.dumps(rule, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         )
-        if batch and (len(batch) >= max_items or approx_bytes + item_bytes + 1 > max_bytes):
+        needed = item_bytes + (1 if batch else 0)
+        if batch and (len(batch) >= max_items or approx_bytes + needed >= max_bytes):
             _flush()
+            needed = item_bytes
         batch.append(rule)
-        approx_bytes += item_bytes + 1
+        approx_bytes += needed
 
     _flush()
     return parts
@@ -480,12 +482,14 @@ def build_publish_snapshot(
         parts = _split_into_parts(rules, max_items=max_items_per_part, max_bytes=max_bytes_per_part)
 
         part_meta_list: list[dict[str, Any]] = []
+        rank_offset = 0
         for idx, (batch_rules, payload) in enumerate(parts, start=1):
             part_id = f"part-{idx:03d}"
             rel_path = f"{spec.subpath}/{part_id}.json"
             files[rel_path] = payload
-            start_rank = (idx - 1) * max_items_per_part + 1
-            end_rank = start_rank + len(batch_rules) - 1
+            start_rank = rank_offset + 1
+            end_rank = rank_offset + len(batch_rules)
+            rank_offset = end_rank
             part_meta_list.append(
                 {
                     "id": part_id,
