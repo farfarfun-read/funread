@@ -35,6 +35,7 @@ from sqlalchemy import (
     Boolean,
     DateTime,
     Float,
+    Index,
     Integer,
     String,
     Text,
@@ -93,7 +94,7 @@ class ReaderBase(DeclarativeBase):
 
 
 #: 当前阅读端 schema 版本号，配合 `ReaderSchemaVersion` 追踪迁移历史。
-READER_SCHEMA_VERSION = 3
+READER_SCHEMA_VERSION = 4
 
 
 class ReaderSchemaVersion(ReaderBase):
@@ -116,6 +117,14 @@ class ReaderSourcePref(ReaderBase):
     """
 
     __tablename__ = "reader_source_prefs"
+    __table_args__ = (
+        Index(
+            "ix_reader_source_prefs_type_enabled_ok",
+            "source_type",
+            "enabled",
+            "last_test_ok",
+        ),
+    )
 
     source_type: Mapped[str] = mapped_column(String(32), primary_key=True)
     url_id: Mapped[int] = mapped_column(Integer, primary_key=True)
@@ -146,7 +155,7 @@ class ReaderSourcePref(ReaderBase):
     last_error: Mapped[Optional[str]] = mapped_column(String(1024), nullable=True)
     #: 人工锁定：置真后采集管线永远不自动覆盖 `source_json`，新版本只进入候选池等待比对。
     manual_locked: Mapped[bool] = mapped_column(
-        Boolean, nullable=False, default=False, server_default=text("0")
+        Boolean, nullable=False, default=False, server_default=text("false")
     )
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(
@@ -170,6 +179,12 @@ class ReaderSourceCandidate(ReaderBase):
             "url_id",
             "semantic_md5",
             name="uq_reader_source_candidates_semantic",
+        ),
+        Index(
+            "ix_reader_source_candidates_type_status_uid",
+            "source_type",
+            "status",
+            "url_id",
         ),
     )
 
@@ -511,17 +526,72 @@ def _record_schema_version(engine) -> None:
             session.commit()
 
 
+def _migrate_added_indexes(engine) -> None:
+    """为既有表幂等补齐复合热索引（跳过已存在的索引，避免重复建表扫描）。"""
+    inspector = inspect(engine)
+    quote = engine.dialect.identifier_preparer.quote
+    existing_tables = set(inspector.get_table_names())
+    specs = (
+        (
+            "reader_source_prefs",
+            "ix_reader_source_prefs_type_enabled_ok",
+            ("source_type", "enabled", "last_test_ok"),
+        ),
+        (
+            "reader_source_candidates",
+            "ix_reader_source_candidates_type_status_uid",
+            ("source_type", "status", "url_id"),
+        ),
+    )
+    for table, idx_name, cols in specs:
+        if table not in existing_tables:
+            continue
+        present = {idx["name"] for idx in inspector.get_indexes(table)}
+        if idx_name in present:
+            continue
+        col_sql = ", ".join(quote(c) for c in cols)
+        try:
+            with engine.begin() as connection:
+                connection.execute(
+                    text(
+                        f"CREATE INDEX IF NOT EXISTS {quote(idx_name)} ON {quote(table)} ({col_sql})"
+                    )
+                )
+            logger.info(f"{table} 已补上复合索引 {idx_name}")
+        except Exception as exc:
+            logger.warning(f"{table} 补建索引 {idx_name} 跳过：{exc}")
+
+
+def _is_schema_current(engine) -> bool:
+    """单次 RTT 判定当前库是否已落地最新 schema 版本，避免每次进程启动做数十次全表反射。"""
+    try:
+        with engine.connect() as conn:
+            row = conn.execute(
+                text("SELECT 1 FROM reader_schema_version WHERE version = :ver"),
+                {"ver": READER_SCHEMA_VERSION},
+            ).first()
+            return row is not None
+    except Exception:
+        return False
+
+
 def init_reader_db(database_url: Optional[str] = None) -> None:
+    from ..manage.source.storage import is_sqlite_url
+
     with _DB_INIT_LOCK:
         engine = _get_engine(database_url)
         key = str(engine.url)
         if key in _INITIALIZED_DATABASES:
+            return
+        if not is_sqlite_url(key) and _is_schema_current(engine):
+            _INITIALIZED_DATABASES.add(key)
             return
         #  先迁移再 create_all：create_all 只会跳过已存在的表，不会去改它的形状，
         #  所以旧表必须在这之前重建好。
         _migrate_user_scope(engine)
         _migrate_added_columns(engine)
         ReaderBase.metadata.create_all(engine)
+        _migrate_added_indexes(engine)
         _record_schema_version(engine)
         _INITIALIZED_DATABASES.add(key)
 
@@ -620,6 +690,33 @@ def get_source_json(
                 ReaderSourcePref.url_id == int(url_id),
             )
         )
+
+
+def get_source_json_batch(
+    source_type: str,
+    url_ids: List[int],
+    database_url: Optional[str] = None,
+) -> Dict[int, dict[str, Any]]:
+    """按 url_id 列表批量取回规则 JSON（消除逐条 N+1 查库）。"""
+    clean_ids = sorted({int(uid) for uid in url_ids})
+    if not clean_ids:
+        return {}
+    result: Dict[int, dict[str, Any]] = {}
+    session_factory = get_session_factory(database_url)
+    with session_factory() as session:
+        for start in range(0, len(clean_ids), 200):
+            chunk = clean_ids[start : start + 200]
+            rows = session.execute(
+                select(ReaderSourcePref.url_id, ReaderSourcePref.source_json).where(
+                    ReaderSourcePref.source_type == source_type,
+                    ReaderSourcePref.url_id.in_(chunk),
+                    ReaderSourcePref.source_json.is_not(None),
+                )
+            ).all()
+            for uid, raw in rows:
+                if isinstance(raw, dict):
+                    result[int(uid)] = raw
+    return result
 
 
 def iter_source_json(source_type: str, database_url: Optional[str] = None):
@@ -872,7 +969,14 @@ def record_source_result(
     """
     session_factory = get_session_factory(database_url)
     with session_factory() as session:
-        row = session.get(ReaderSourcePref, (source_type, int(url_id)))
+        row = session.execute(
+            select(ReaderSourcePref)
+            .options(defer(ReaderSourcePref.source_json))
+            .where(
+                ReaderSourcePref.source_type == source_type,
+                ReaderSourcePref.url_id == int(url_id),
+            )
+        ).scalar_one_or_none()
         if row is None:
             row = ReaderSourcePref(source_type=source_type, url_id=int(url_id))
             session.add(row)
@@ -909,7 +1013,14 @@ def record_source_test(
     """
     session_factory = get_session_factory(database_url)
     with session_factory() as session:
-        row = session.get(ReaderSourcePref, (source_type, int(url_id)))
+        row = session.execute(
+            select(ReaderSourcePref)
+            .options(defer(ReaderSourcePref.source_json))
+            .where(
+                ReaderSourcePref.source_type == source_type,
+                ReaderSourcePref.url_id == int(url_id),
+            )
+        ).scalar_one_or_none()
         if row is None:
             row = ReaderSourcePref(source_type=source_type, url_id=int(url_id))
             session.add(row)
@@ -1640,7 +1751,9 @@ def upsert_source_candidates(
         for start in range(0, len(md5_list), 500):
             chunk = md5_list[start : start + 500]
             for row in session.execute(
-                select(ReaderSourceCandidate).where(
+                select(ReaderSourceCandidate)
+                .options(defer(ReaderSourceCandidate.source_json))
+                .where(
                     ReaderSourceCandidate.source_type.in_(types),
                     ReaderSourceCandidate.url_id.in_(url_ids),
                     ReaderSourceCandidate.semantic_md5.in_(chunk),
@@ -1744,7 +1857,11 @@ def record_candidate_probe(
 ) -> Optional[ReaderSourceCandidate]:
     session_factory = get_session_factory(database_url)
     with session_factory() as session:
-        row = session.get(ReaderSourceCandidate, int(candidate_id))
+        row = session.execute(
+            select(ReaderSourceCandidate)
+            .options(defer(ReaderSourceCandidate.source_json))
+            .where(ReaderSourceCandidate.id == int(candidate_id))
+        ).scalar_one_or_none()
         if row is None:
             return None
         row.probe_ok = bool(ok)
@@ -1754,7 +1871,6 @@ def record_candidate_probe(
         row.probe_error = (error or "")[:1024]
         row.probed_at = utcnow()
         session.commit()
-        session.refresh(row)
         return row
 
 
@@ -1765,12 +1881,15 @@ def set_candidate_status(
 ) -> Optional[ReaderSourceCandidate]:
     session_factory = get_session_factory(database_url)
     with session_factory() as session:
-        row = session.get(ReaderSourceCandidate, int(candidate_id))
+        row = session.execute(
+            select(ReaderSourceCandidate)
+            .options(defer(ReaderSourceCandidate.source_json))
+            .where(ReaderSourceCandidate.id == int(candidate_id))
+        ).scalar_one_or_none()
         if row is None:
             return None
         row.status = status
         session.commit()
-        session.refresh(row)
         return row
 
 
@@ -1782,12 +1901,18 @@ def set_source_manual_lock(
 ) -> Optional[ReaderSourcePref]:
     session_factory = get_session_factory(database_url)
     with session_factory() as session:
-        row = session.get(ReaderSourcePref, (source_type, int(url_id)))
+        row = session.execute(
+            select(ReaderSourcePref)
+            .options(defer(ReaderSourcePref.source_json))
+            .where(
+                ReaderSourcePref.source_type == source_type,
+                ReaderSourcePref.url_id == int(url_id),
+            )
+        ).scalar_one_or_none()
         if row is None:
             return None
         row.manual_locked = bool(locked)
         session.commit()
-        session.refresh(row)
         return row
 
 
@@ -2512,6 +2637,8 @@ __all__ = [
     "get_session_factory",
     "get_shelf_book",
     "get_source_candidate",
+    "get_source_json",
+    "get_source_json_batch",
     "get_source_master",
     "get_source_master_summary",
     "get_subscription",

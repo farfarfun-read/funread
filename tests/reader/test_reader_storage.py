@@ -503,14 +503,18 @@ def test_adding_columns_twice_is_a_no_op(tmp_path, monkeypatch):
 def test_existing_source_prefs_get_last_test_columns(db):
     engine = _get_engine(db)
     with engine.begin() as connection:
+        connection.execute(text("DROP INDEX IF EXISTS ix_reader_source_prefs_type_enabled_ok"))
         connection.execute(text("ALTER TABLE reader_source_prefs DROP COLUMN last_test_at"))
         connection.execute(text("ALTER TABLE reader_source_prefs DROP COLUMN last_test_ok"))
         connection.execute(text("ALTER TABLE reader_source_prefs DROP COLUMN enabled_override"))
 
     storage._migrate_added_columns(engine)
+    storage._migrate_added_indexes(engine)
 
     columns = {column["name"] for column in inspect(engine).get_columns("reader_source_prefs")}
     assert {"last_test_at", "last_test_ok", "enabled_override"} <= columns
+    indexes = {idx["name"] for idx in inspect(engine).get_indexes("reader_source_prefs")}
+    assert "ix_reader_source_prefs_type_enabled_ok" in indexes
 
 
 def test_test_results_accumulate_instead_of_resetting(db):

@@ -31,6 +31,7 @@ from .storage import (
     ReaderSourcePref,
     get_session_factory,
     get_source_json,
+    get_source_json_batch,
     iter_source_json,
     list_source_prefs,
     upsert_source_candidates,
@@ -561,16 +562,54 @@ class SourceRegistry:
     def iter_candidates(self) -> Iterator[Tuple[int, SourceSpec]]:
         """按候选池顺序惰性产出 `(url_id, spec)`，跳过装载不出来的。
 
-        生成器避免一次把所有规则 JSON 读进内存。
+        按 64 条为一批预加载未命中缓存的规则 JSON（消除冷缓存下数百次 N+1 查库），
+        同时避免一次性把全库上万条规则读进内存。
 
         顺序来自 `list_source_prefs` 的 ORDER BY：**实跑成功过的排最前**。所以用得
         越久，搜索命中得越快 —— 能用的源会浮到池子顶部。
         """
-        for pref in self.prefs(limit=None):
-            spec = self.load_spec(pref.url_id)
-            if spec is None:
-                continue
-            yield int(pref.url_id), spec
+        prefs = self.prefs(limit=None)
+        batch_size = 64
+        for start in range(0, len(prefs), batch_size):
+            chunk = prefs[start : start + batch_size]
+            now = time.monotonic()
+            missing_ids: list[int] = []
+            with self._spec_lock:
+                for pref in chunk:
+                    uid = int(pref.url_id)
+                    cached = self._specs.get(uid)
+                    if cached is None or now - cached[0] >= SPEC_CACHE_SECONDS:
+                        missing_ids.append(uid)
+            if missing_ids:
+                raw_map = get_source_json_batch(
+                    self.source_type, missing_ids, database_url=self.database_url
+                )
+                loaded_now = time.monotonic()
+                with self._spec_lock:
+                    for uid in missing_ids:
+                        data = raw_map.get(uid)
+                        if data is None:
+                            self._specs.pop(uid, None)
+                            continue
+                        try:
+                            spec = load_source(data, source_type=self.source_type)
+                        except Exception as exc:
+                            logger.debug(f"Failed to load source {self.source_type}/{uid}: {exc}")
+                            self._specs.pop(uid, None)
+                            continue
+                        self._specs[uid] = (loaded_now, spec)
+                        self._specs.move_to_end(uid)
+                    while len(self._specs) > MAX_SPEC_CACHE:
+                        self._specs.popitem(last=False)
+
+            for pref in chunk:
+                uid = int(pref.url_id)
+                with self._spec_lock:
+                    cached = self._specs.get(uid)
+                    spec = cached[1] if cached is not None else None
+                if spec is None:
+                    continue
+                yield uid, spec
 
 
 __all__ = ["SCAN_BATCH_SIZE", "SOURCE_STATUS_AVAILABLE", "SourceRegistry"]

@@ -192,8 +192,19 @@ def _get_engine(database_url: str | None = None):
     resolved_url = _get_database_url(database_url)
     engine = _ENGINE_CACHE.get(resolved_url)
     if engine is None:
-        engine = create_engine(resolved_url, future=True)
-        if is_sqlite_url(resolved_url):
+        sqlite = is_sqlite_url(resolved_url)
+        pool_kwargs: dict[str, Any] = (
+            {}
+            if sqlite
+            else {
+                "pool_pre_ping": True,
+                "pool_recycle": 1800,
+                "pool_size": 16,
+                "max_overflow": 24,
+            }
+        )
+        engine = create_engine(resolved_url, future=True, **pool_kwargs)
+        if sqlite:
             event.listen(engine, "connect", _tune_sqlite)
         _ENGINE_CACHE[resolved_url] = engine
     return engine

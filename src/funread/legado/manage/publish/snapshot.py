@@ -17,7 +17,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional
 
-from sqlalchemy import select
+from sqlalchemy import Text, cast, func, select
 
 from funread.base import config
 
@@ -386,6 +386,83 @@ def _select_bucket_prefs(prefs: list[ReaderSourcePref], spec: BucketSpec) -> lis
     return matched
 
 
+def _estimate_parts_from_sizes(
+    item_sizes: list[int],
+    *,
+    max_items: int = DEFAULT_PART_MAX_ITEMS,
+    max_bytes: int = DEFAULT_PART_MAX_BYTES,
+) -> tuple[int, int]:
+    """仅根据单条字节数估算分片数量与总字节数（用于零 JSON 传输的快速预览）。"""
+    if not item_sizes:
+        return 0, 0
+    part_count = 0
+    total_bytes = 0
+    batch_len = 0
+    approx_bytes = 2
+
+    def _flush() -> None:
+        nonlocal part_count, total_bytes, batch_len, approx_bytes
+        if batch_len <= 0:
+            return
+        part_count += 1
+        total_bytes += approx_bytes
+        batch_len = 0
+        approx_bytes = 2
+
+    for size in item_sizes:
+        sz = max(2, int(size))
+        needed = sz + (1 if batch_len else 0)
+        if batch_len and (batch_len >= max_items or approx_bytes + needed >= max_bytes):
+            _flush()
+            needed = sz
+        batch_len += 1
+        approx_bytes += needed
+
+    _flush()
+    return part_count, total_bytes
+
+
+def _load_enabled_pref_sizes(
+    database_url: Optional[str] = None,
+) -> list[tuple[Any, int]]:
+    """仅查轻量元数据列与 DB 端 JSON 字节长度，预览阶段零 `source_json` / `last_error` 跨网传输。"""
+    from sqlalchemy.orm import load_only
+
+    from ...reader.storage import ReaderSourcePref, get_session_factory
+
+    session_factory = get_session_factory(database_url)
+    with session_factory() as session:
+        dialect = session.get_bind().dialect.name
+        if dialect == "postgresql":
+            size_expr = func.octet_length(cast(ReaderSourcePref.source_json, Text))
+        else:
+            size_expr = func.length(cast(ReaderSourcePref.source_json, Text))
+        rows = session.execute(
+            select(ReaderSourcePref, size_expr)
+            .options(
+                load_only(
+                    ReaderSourcePref.source_type,
+                    ReaderSourcePref.url_id,
+                    ReaderSourcePref.manual_locked,
+                    ReaderSourcePref.last_test_ok,
+                    ReaderSourcePref.is_complete,
+                    ReaderSourcePref.needs_js,
+                    ReaderSourcePref.has_explore,
+                    ReaderSourcePref.test_count,
+                    ReaderSourcePref.test_ok_count,
+                    ReaderSourcePref.weight,
+                    ReaderSourcePref.fail_count,
+                    ReaderSourcePref.last_ok_at,
+                )
+            )
+            .where(
+                ReaderSourcePref.enabled.is_(True),
+                ReaderSourcePref.source_json.is_not(None),
+            )
+        ).all()
+    return [(pref, int(sz or 0)) for pref, sz in rows]
+
+
 def preview_publish_snapshot(
     *,
     database_url: Optional[str] = None,
@@ -393,23 +470,21 @@ def preview_publish_snapshot(
     max_items_per_part: int = DEFAULT_PART_MAX_ITEMS,
     max_bytes_per_part: int = DEFAULT_PART_MAX_BYTES,
 ) -> SnapshotPreview:
-    """预览当前 B 端源池各分桶待发布统计（不触发网络请求）。"""
+    """预览当前 B 端源池各分桶待发布统计（不拉取大 JSON、不触发网络请求）。"""
     cfg = publish_config or resolve_publish_config()
-    prefs = _load_enabled_prefs(database_url=database_url)
+    pref_sizes = _load_enabled_pref_sizes(database_url=database_url)
+    size_by_key = {(p.source_type, int(p.url_id)): sz for p, sz in pref_sizes}
+    prefs = [p for p, _ in pref_sizes]
     total_book = sum(1 for p in prefs if p.source_type == "book")
     total_rss = sum(1 for p in prefs if p.source_type == "rss")
     buckets: list[BucketStats] = []
 
     for spec in BUCKET_SPECS:
         selected = _select_bucket_prefs(prefs, spec)
-        rules = [
-            _sanitize_export_rule(
-                p.source_json, source_type=spec.source_type, group_tag=spec.group_tag
-            )
-            for p in selected
-            if isinstance(p.source_json, dict)
-        ]
-        parts = _split_into_parts(rules, max_items=max_items_per_part, max_bytes=max_bytes_per_part)
+        sizes = [size_by_key[(p.source_type, int(p.url_id))] for p in selected]
+        part_count, total_bytes = _estimate_parts_from_sizes(
+            sizes, max_items=max_items_per_part, max_bytes=max_bytes_per_part
+        )
         buckets.append(
             BucketStats(
                 key=spec.key,
@@ -417,9 +492,9 @@ def preview_publish_snapshot(
                 subpath=spec.subpath,
                 title=spec.title,
                 description=spec.description,
-                source_count=len(rules),
-                part_count=len(parts),
-                total_bytes=sum(len(payload) for _, payload in parts),
+                source_count=len(selected),
+                part_count=part_count,
+                total_bytes=total_bytes,
             )
         )
 
@@ -470,15 +545,33 @@ def build_publish_snapshot(
     manifest_buckets: list[dict[str, Any]] = []
     catalog_items_by_key: dict[str, list[dict[str, Any]]] = {}
 
+    # 跨重叠分桶缓存已剥离冗余字段的基础规则（book_verified/locked/explore 是 book_all 的子集），
+    # 避免对同一条规则反复执行 3~4 次 deepcopy + strip_storage_bloat。
+    from ...reader.merge import strip_storage_bloat
+
+    base_clean_cache: dict[tuple[str, int], dict[str, Any]] = {}
+
+    def _rule_for_bucket(pref: ReaderSourcePref, spec: BucketSpec) -> dict[str, Any]:
+        cache_key = (spec.source_type, int(pref.url_id))
+        base_clean = base_clean_cache.get(cache_key)
+        if base_clean is None:
+            cleaned = strip_storage_bloat(copy.deepcopy(pref.source_json))
+            cleaned.pop("lastUpdateTime", None)
+            base_clean_cache[cache_key] = cleaned
+            base_clean = cleaned
+        # 仅浅拷贝顶层字典来写分桶专属 group_tag，避免深拷贝整棵规则树
+        rule = dict(base_clean)
+        group_key = "bookSourceGroup" if spec.source_type == "book" else "sourceGroup"
+        existing_group = str(rule.get(group_key) or "").strip()
+        if not existing_group:
+            rule[group_key] = spec.group_tag
+        elif spec.group_tag not in existing_group:
+            rule[group_key] = f"{spec.group_tag},{existing_group}"
+        return rule
+
     for spec in BUCKET_SPECS:
         selected = _select_bucket_prefs(prefs, spec)
-        rules = [
-            _sanitize_export_rule(
-                p.source_json, source_type=spec.source_type, group_tag=spec.group_tag
-            )
-            for p in selected
-            if isinstance(p.source_json, dict)
-        ]
+        rules = [_rule_for_bucket(p, spec) for p in selected if isinstance(p.source_json, dict)]
         parts = _split_into_parts(rules, max_items=max_items_per_part, max_bytes=max_bytes_per_part)
 
         part_meta_list: list[dict[str, Any]] = []
