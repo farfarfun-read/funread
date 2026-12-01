@@ -42,14 +42,17 @@ def _book_rule(idx: int, *, with_explore: bool = False) -> dict:
     return base
 
 
-def _rss_rule(idx: int) -> dict:
-    return {
+def _rss_rule(idx: int, *, custom_order: int | None = None) -> dict:
+    rule = {
         "sourceName": f"示例订阅-{idx}",
         "sourceUrl": f"https://rss-{idx}.example.com/feed",
         "ruleArticles": "class.post",
         "ruleTitle": "tag.a@text",
         "ruleLink": "tag.a@href",
     }
+    if custom_order is not None:
+        rule["customOrder"] = custom_order
+    return rule
 
 
 def _seed_pool(tmp_path: Path) -> str:
@@ -70,7 +73,10 @@ def _seed_pool(tmp_path: Path) -> str:
         ],
         origin_label="seed",
     )
-    rss_reg.ingest([[_rss_rule(1), _rss_rule(2)]], origin_label="seed")
+    rss_reg.ingest(
+        [[_rss_rule(1, custom_order=-10106724), _rss_rule(2, custom_order=-99999999)]],
+        origin_label="seed",
+    )
 
     book_prefs = storage.list_source_prefs("book", database_url=db_url)
     rss_prefs = storage.list_source_prefs("rss", database_url=db_url)
@@ -127,12 +133,20 @@ def test_build_and_preview_publish_snapshot(tmp_path: Path):
     assert "catalogs/book-verified.json" in entry[0]["sortUrl"]
     assert "catalogs/meta.json" in entry[0]["sortUrl"]
 
-    # 验证导出规则已清洗 lastUpdateTime 并打上 FunRead 分组，且人工锁定源排在首位
+    # 验证导出规则已清洗 lastUpdateTime、按质量排名重写正整数 customOrder 并打上 FunRead 分组
     verified_part1 = json.loads(bundle.files["book/verified/part-001.json"].decode("utf-8"))
     assert len(verified_part1) == 2
     assert verified_part1[0]["bookSourceName"] == "示例书源-1"
+    assert verified_part1[0]["customOrder"] == 1
+    assert verified_part1[1]["customOrder"] == 2
     assert "lastUpdateTime" not in verified_part1[0]
     assert "FunRead·精选" in verified_part1[0]["bookSourceGroup"]
+
+    # 验证订阅源极端负数 customOrder 已被归一化为正整数排名，绝不会反超 entry.json (-999999999)
+    assert entry[0]["customOrder"] == -999999999
+    rss_all_part1 = json.loads(bundle.files["rss/all/part-001.json"].decode("utf-8"))
+    assert [item["customOrder"] for item in rss_all_part1] == [1, 2]
+    assert all(item["customOrder"] > entry[0]["customOrder"] for item in rss_all_part1)
 
     # 验证 HTML 页同时包含静态直出 FunRead 与 Legado 双端导入链接（零 href="#" 占位）及自更新横幅
     portal_html = bundle.files["index.html"].decode("utf-8")

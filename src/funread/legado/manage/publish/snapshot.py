@@ -560,7 +560,9 @@ def build_publish_snapshot(
 
     base_clean_cache: dict[tuple[str, int], dict[str, Any]] = {}
 
-    def _rule_for_bucket(pref: ReaderSourcePref, spec: BucketSpec) -> dict[str, Any]:
+    def _rule_for_bucket(
+        pref: ReaderSourcePref, spec: BucketSpec, *, custom_order: int
+    ) -> dict[str, Any]:
         cache_key = (spec.source_type, int(pref.url_id))
         base_clean = base_clean_cache.get(cache_key)
         if base_clean is None:
@@ -568,8 +570,11 @@ def build_publish_snapshot(
             cleaned.pop("lastUpdateTime", None)
             base_clean_cache[cache_key] = cleaned
             base_clean = cleaned
-        # 仅浅拷贝顶层字典来写分桶专属 group_tag，避免深拷贝整棵规则树
+        # 仅浅拷贝顶层字典来写分桶专属 group_tag 与质量排序号，避免深拷贝整棵规则树
         rule = dict(base_clean)
+        # 按发布中心质量排名重写正整数 customOrder（1..N），防止第三方野生源自带极端负数
+        # customOrder（如 -10106724）在 Legado / FunRead App 中反超「FunRead 源中心」置顶位
+        rule["customOrder"] = int(custom_order)
         group_key = "bookSourceGroup" if spec.source_type == "book" else "sourceGroup"
         existing_group = str(rule.get(group_key) or "").strip()
         if not existing_group:
@@ -580,7 +585,12 @@ def build_publish_snapshot(
 
     for spec in BUCKET_SPECS:
         selected = _select_bucket_prefs(prefs, spec, exclude_failed=exclude_failed)
-        rules = [_rule_for_bucket(p, spec) for p in selected if isinstance(p.source_json, dict)]
+        rules = [
+            _rule_for_bucket(p, spec, custom_order=rank)
+            for rank, p in enumerate(
+                (p for p in selected if isinstance(p.source_json, dict)), start=1
+            )
+        ]
         parts = _split_into_parts(rules, max_items=max_items_per_part, max_bytes=max_bytes_per_part)
 
         part_meta_list: list[dict[str, Any]] = []
@@ -725,7 +735,7 @@ def build_publish_snapshot(
             "sourceUrl": cfg.entry_url,
             "sourceIcon": f"{base_url}assets/logo.svg",
             "sourceGroup": "FunRead",
-            "customOrder": -9999999,
+            "customOrder": -999999999,
             "enabled": True,
             "enableJs": True,
             "singleUrl": False,
