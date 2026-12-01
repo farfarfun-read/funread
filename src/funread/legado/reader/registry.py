@@ -463,9 +463,12 @@ class SourceRegistry:
                             to_consolidate.append(uid_i)
 
             if to_consolidate:
+                from concurrent.futures import ThreadPoolExecutor
+
+                from ...base.config import is_sqlite_url, resolve_database_url
                 from .consolidate import consolidate_site_candidates
 
-                for uid_i in to_consolidate:
+                def _consolidate_one(uid_i: int) -> None:
                     try:
                         consolidate_site_candidates(
                             self.source_type,
@@ -478,6 +481,16 @@ class SourceRegistry:
                         logger.warning(
                             f"Auto-consolidate skipped for {self.source_type}/{uid_i}: {exc}"
                         )
+
+                resolved_db = self.database_url or resolve_database_url()
+                if len(to_consolidate) > 1 and not is_sqlite_url(resolved_db):
+                    # 远端 PG/MySQL 单次 RTT 较高，并发归并独立站点可降耗时约 8x；SQLite 保持串行避免写锁冲突
+                    max_workers = min(8, len(to_consolidate))
+                    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                        list(pool.map(_consolidate_one, to_consolidate))
+                else:
+                    for uid_i in to_consolidate:
+                        _consolidate_one(uid_i)
 
         self.invalidate()
         return len(grouped)

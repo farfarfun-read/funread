@@ -44,6 +44,7 @@ from sqlalchemy import (
     cast,
     delete,
     func,
+    insert,
     inspect,
     select,
     text,
@@ -1761,6 +1762,8 @@ def upsert_source_candidates(
             ).scalars():
                 existing[(row.source_type, int(row.url_id), row.semantic_md5)] = row
 
+        now = utcnow()
+        new_rows: list[dict[str, Any]] = []
         for key, payload in deduped_batch.items():
             row = existing.get(key)
             if row is not None:
@@ -1773,23 +1776,31 @@ def upsert_source_candidates(
                 if payload.get("origin_label") and not row.origin_label:
                     row.origin_label = sanitize_json_value(str(payload["origin_label"]))[:255]
                 continue
-            row = ReaderSourceCandidate(
-                source_type=key[0],
-                url_id=key[1],
-                semantic_md5=key[2],
-                name=sanitize_json_value(str(payload.get("name") or ""))[:255],
-                origin_label=sanitize_json_value(str(payload.get("origin_label") or ""))[:255],
-                source_json=sanitize_json_value(payload["source_json"]),
-                is_complete=bool(payload.get("is_complete", False)),
-                needs_js=bool(payload.get("needs_js", False)),
-                has_explore=bool(payload.get("has_explore", False)),
-                quality_score=int(payload.get("quality_score", 0)),
-                status=str(payload.get("status") or "pending"),
+            new_rows.append(
+                {
+                    "source_type": key[0],
+                    "url_id": key[1],
+                    "semantic_md5": key[2],
+                    "name": sanitize_json_value(str(payload.get("name") or ""))[:255],
+                    "origin_label": sanitize_json_value(str(payload.get("origin_label") or ""))[
+                        :255
+                    ],
+                    "source_json": sanitize_json_value(payload["source_json"]),
+                    "is_complete": bool(payload.get("is_complete", False)),
+                    "needs_js": bool(payload.get("needs_js", False)),
+                    "has_explore": bool(payload.get("has_explore", False)),
+                    "quality_score": int(payload.get("quality_score", 0)),
+                    "status": str(payload.get("status") or "pending"),
+                    "is_delta": False,
+                    "created_at": now,
+                    "updated_at": now,
+                }
             )
-            session.add(row)
-            existing[key] = row
             inserted += 1
             inserted_url_ids.add(key[1])
+        # Core 批量 INSERT（单次 executemany，避免逐行 ORM INSERT RETURNING 的远端 RTT 风暴）
+        for start in range(0, len(new_rows), 200):
+            session.execute(insert(ReaderSourceCandidate), new_rows[start : start + 200])
         session.commit()
     return {
         "inserted": inserted,
