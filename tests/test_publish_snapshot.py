@@ -374,3 +374,26 @@ def test_publish_default_part_limits_and_byte_capped_ranks(tmp_path: Path):
         assert f"#{start}–#{end}" in part["summary"]
         seen = end
     assert seen == book_all["source_count"]
+
+
+def test_publish_excludes_failed_sources_by_default_but_preserves_locked(tmp_path: Path):
+    db_url = _seed_pool(tmp_path)
+    book_prefs = storage.list_source_prefs("book", database_url=db_url)
+    rss_prefs = storage.list_source_prefs("rss", database_url=db_url)
+    # 将 3 号未测书源和 2 号订阅源标记为实测失败；1 号已锁定书源也标记为失败（因人工锁定应保留）
+    record_source_test("book", book_prefs[2].url_id, ok=False, error="timeout", database_url=db_url)
+    record_source_test("rss", rss_prefs[1].url_id, ok=False, error="404", database_url=db_url)
+    record_source_test("book", book_prefs[0].url_id, ok=False, error="flake", database_url=db_url)
+
+    cfg = PublishConfig(repo="farfarfun-read/funread-cache", branch="master", dist_dir="dist")
+    # 默认 exclude_failed=True：剔除未锁定的失败源（book[2]、rss[1]），保留人工锁定源 book[0]
+    p_clean = preview_publish_snapshot(database_url=db_url, publish_config=cfg)
+    counts_clean = {b.key: b.source_count for b in p_clean.buckets}
+    assert counts_clean["book_all"] == 2
+    assert counts_clean["rss_all"] == 1
+
+    # 显式关闭 exclude_failed=False：全量保留
+    p_all = preview_publish_snapshot(database_url=db_url, publish_config=cfg, exclude_failed=False)
+    counts_all = {b.key: b.source_count for b in p_all.buckets}
+    assert counts_all["book_all"] == 3
+    assert counts_all["rss_all"] == 2

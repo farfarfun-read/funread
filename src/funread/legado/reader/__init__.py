@@ -41,6 +41,12 @@ from .merge import (
     safe_merge_rules,
     strip_storage_bloat,
 )
+from .patrol import (
+    PatrolConflictsReport,
+    PatrolPoolReport,
+    patrol_conflict_sites,
+    patrol_source_pool,
+)
 from .registry import SourceRegistry
 from .rss_service import KIND_FEED, KIND_LEGADO, RssService
 from .service import (
@@ -132,6 +138,8 @@ __all__ = [
     "KIND_FEED",
     "KIND_LEGADO",
     "LOCAL_USER_ID",
+    "PatrolConflictsReport",
+    "PatrolPoolReport",
     "ProbeStep",
     "RSS_CORE_FIELDS",
     "ReaderChapterCache",
@@ -194,6 +202,8 @@ __all__ = [
     "normalize_legado_selector",
     "normalize_search_url",
     "parse_explore_to_entries",
+    "patrol_conflict_sites",
+    "patrol_source_pool",
     "probe_source_rules",
     "promote_source_rules",
     "query_merge_queue",

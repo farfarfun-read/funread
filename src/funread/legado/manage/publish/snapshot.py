@@ -370,10 +370,17 @@ def _load_enabled_prefs(database_url: Optional[str] = None) -> list[ReaderSource
     return [row for row in rows if isinstance(row.source_json, dict)]
 
 
-def _select_bucket_prefs(prefs: list[ReaderSourcePref], spec: BucketSpec) -> list[ReaderSourcePref]:
+def _select_bucket_prefs(
+    prefs: list[ReaderSourcePref],
+    spec: BucketSpec,
+    *,
+    exclude_failed: bool = True,
+) -> list[ReaderSourcePref]:
     matched: list[ReaderSourcePref] = []
     for pref in prefs:
         if pref.source_type != spec.source_type:
+            continue
+        if exclude_failed and pref.last_test_ok is False and not pref.manual_locked:
             continue
         if spec.key.endswith("_verified") and pref.last_test_ok is not True:
             continue
@@ -469,6 +476,7 @@ def preview_publish_snapshot(
     publish_config: Optional[PublishConfig] = None,
     max_items_per_part: int = DEFAULT_PART_MAX_ITEMS,
     max_bytes_per_part: int = DEFAULT_PART_MAX_BYTES,
+    exclude_failed: bool = True,
 ) -> SnapshotPreview:
     """预览当前 B 端源池各分桶待发布统计（不拉取大 JSON、不触发网络请求）。"""
     cfg = publish_config or resolve_publish_config()
@@ -480,7 +488,7 @@ def preview_publish_snapshot(
     buckets: list[BucketStats] = []
 
     for spec in BUCKET_SPECS:
-        selected = _select_bucket_prefs(prefs, spec)
+        selected = _select_bucket_prefs(prefs, spec, exclude_failed=exclude_failed)
         sizes = [size_by_key[(p.source_type, int(p.url_id))] for p in selected]
         part_count, total_bytes = _estimate_parts_from_sizes(
             sizes, max_items=max_items_per_part, max_bytes=max_bytes_per_part
@@ -522,6 +530,7 @@ def build_publish_snapshot(
     publish_config: Optional[PublishConfig] = None,
     max_items_per_part: int = DEFAULT_PART_MAX_ITEMS,
     max_bytes_per_part: int = DEFAULT_PART_MAX_BYTES,
+    exclude_failed: bool = True,
     now: Optional[datetime] = None,
 ) -> SnapshotBundle:
     """从 B 端 `reader_source_prefs` 离线构建完整静态发布包 `SnapshotBundle`。"""
@@ -570,7 +579,7 @@ def build_publish_snapshot(
         return rule
 
     for spec in BUCKET_SPECS:
-        selected = _select_bucket_prefs(prefs, spec)
+        selected = _select_bucket_prefs(prefs, spec, exclude_failed=exclude_failed)
         rules = [_rule_for_bucket(p, spec) for p in selected if isinstance(p.source_json, dict)]
         parts = _split_into_parts(rules, max_items=max_items_per_part, max_bytes=max_bytes_per_part)
 
