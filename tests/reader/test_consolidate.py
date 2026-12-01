@@ -134,7 +134,7 @@ def test_consolidate_site_builds_master_clears_deltas_and_eliminates_redundant(r
         "exploreUrl": json.dumps([{"title": "科幻", "url": "/sort/4"}], ensure_ascii=False),
     }
 
-    assert registry.ingest([[c1, c2, c3]], origin_label="collect:1") == 1
+    assert registry.ingest([[c1, c2, c3]], origin_label="collect:1", auto_consolidate=False) == 1
     prefs = storage.list_source_prefs("book", database_url=db_url)
     uid = prefs[0].url_id
 
@@ -268,7 +268,9 @@ def test_round2_deep_consolidators_search_url_header_explore_and_metadata(regist
         },
         "customButton": "x",
     }
-    assert registry.ingest([[cand_a, cand_b]], origin_label="collect:r2") == 1
+    assert (
+        registry.ingest([[cand_a, cand_b]], origin_label="collect:r2", auto_consolidate=False) == 1
+    )
     uid = storage.list_source_prefs("book", database_url=db_url)[0].url_id
 
     res = consolidate_site_candidates("book", uid, dry_run=False, database_url=db_url)
@@ -387,7 +389,7 @@ def test_round3_unquoted_js_selector_shorthand_book_url_pattern_and_search_extra
             "content": "#nr1@html##广告B",
         },
     }
-    assert registry.ingest([[c1, c2]], origin_label="collect:r3") == 1
+    assert registry.ingest([[c1, c2]], origin_label="collect:r3", auto_consolidate=False) == 1
     uid = storage.list_source_prefs("book", database_url=db_url)[0].url_id
 
     res = consolidate_site_candidates("book", uid, dry_run=False, database_url=db_url)
@@ -413,7 +415,7 @@ def test_round3_url_field_deletion_regex_not_merged_and_rss_defaults_consolidate
         **BASE_SITE,
         "ruleSearch": {**BASE_SITE["ruleSearch"], "bookUrl": "a@href##/m/"},
     }
-    assert book_reg.ingest([[b1, b2]], origin_label="collect:r3-url") == 1
+    assert book_reg.ingest([[b1, b2]], origin_label="collect:r3-url", auto_consolidate=False) == 1
     b_uid = storage.list_source_prefs("book", database_url=db_url)[0].url_id
     b_res = consolidate_site_candidates("book", b_uid, dry_run=False, database_url=db_url)
     assert b_res.after_candidates == 2
@@ -448,7 +450,7 @@ def test_round3_url_field_deletion_regex_not_merged_and_rss_defaults_consolidate
         "ruleLink": "a@href",
         "ruleContent": "#main@html",
     }
-    assert rss_reg.ingest([[r1, r2]], origin_label="collect:r3-rss") == 1
+    assert rss_reg.ingest([[r1, r2]], origin_label="collect:r3-rss", auto_consolidate=False) == 1
     r_uid = storage.list_source_prefs("rss", database_url=db_url)[0].url_id
     r_res = consolidate_site_candidates("rss", r_uid, dry_run=False, database_url=db_url)
     r_master = get_source_master("rss", r_uid, database_url=db_url)
@@ -462,3 +464,85 @@ def test_round3_url_field_deletion_regex_not_merged_and_rss_defaults_consolidate
     )
     assert r_res.after_candidates == 1
     assert r_res.eliminated_count == 1
+
+
+def test_ingest_auto_consolidates_new_sources_and_prevents_master_clobber_or_merged_revival(
+    registry, db_url
+):
+    # 1. 初次采集 2 条等价变体（默认 auto_consolidate=True）-> 直接自动建主源并收敛为 1 条，0 冲突
+    v1 = dict(BASE_SITE)
+    v2 = {
+        **BASE_SITE,
+        "bookSourceName": "🍅 起点中文 [by.王五]",
+        "bookSourceUrl": "https://novel.demo.com",
+        "searchUrl": "http://novel.demo.com/search?q={{key}}",
+        "exploreUrl": "仙侠::/sort/3",
+    }
+    assert registry.ingest([[v1, v2]], origin_label="collect:1") == 1
+    uid = storage.list_source_prefs("book", database_url=db_url)[0].url_id
+
+    master = get_source_master("book", uid, database_url=db_url)
+    assert master is not None
+    assert master.master_json["bookSourceName"] == "起点中文"
+    assert len(json.loads(master.master_json["exploreUrl"])) == 3  # /sort/1, 2, 3
+    active = list_source_candidates("book", uid, include_rejected=False, database_url=db_url)
+    assert len(active) == 1
+    assert active[0].status == "promoted"
+
+    # 2. 再次采集 1 条只有 1 个新分类且带选择器简写的新源（未锁定、未测活）->
+    #    绝不能冲掉已有主源的 3 个分类，而应自动并入形成 4 个分类且保持 0 冲突！
+    v3_more_explore = {
+        **BASE_SITE,
+        "bookSourceName": "✨ 起点中文 (v2)",
+        "bookSourceUrl": "https://novel.demo.com/",
+        "exploreUrl": "历史::/sort/4",
+        "ruleSearch": {
+            "bookList": "div.book-item",
+            "name": "tag.h3@text",
+            "author": "span.author@text",
+            "bookUrl": "tag.a@href",
+        },
+    }
+    assert registry.ingest([[v3_more_explore]], origin_label="collect:2") == 1
+    active2 = list_source_candidates("book", uid, include_rejected=False, database_url=db_url)
+    assert len(active2) == 1
+    assert active2[0].status == "promoted"
+    pref_json = storage.get_source_json("book", uid, database_url=db_url)
+    assert pref_json is not None
+    assert len(json.loads(pref_json["exploreUrl"])) == 4  # /sort/1, 2, 3, 4 全部保留并合并！
+
+    # 3. 重复采集一条此前已被归档淘汰（merged 且 source_json={}）的旧指纹（v2）->
+    #    不得将其空壳误复活为 promoted！
+    assert registry.ingest([[v2]], origin_label="collect:repeat") == 1
+    all_cands = list_source_candidates("book", uid, include_rejected=True, database_url=db_url)
+    empty_promoted = [
+        c for c in all_cands if c.status == "promoted" and c.source_json == {} and not c.is_delta
+    ]
+    assert empty_promoted == []
+    active3 = list_source_candidates("book", uid, include_rejected=False, database_url=db_url)
+    assert len(active3) == 1
+    assert active3[0].status == "promoted"
+
+    # 4. 采集到一条真正核心正文选择器不同的新源 ->
+    #    主源继续吸收共享字段，仅正文差异作为小 Delta 留作 pending 进入冲突队列等待巡检测活
+    v4_real_diff = {
+        **BASE_SITE,
+        "bookSourceName": "起点中文 [精修版]",
+        "ruleContent": {
+            "content": "#article-body@html",
+        },
+        "exploreUrl": "科幻::/sort/5",
+    }
+    assert registry.ingest([[v4_real_diff]], origin_label="collect:3") == 1
+    active4 = list_source_candidates("book", uid, include_rejected=False, database_url=db_url)
+    assert len(active4) == 2
+    assert sum(1 for c in active4 if c.status == "promoted") == 1
+    assert sum(1 for c in active4 if c.status == "pending") == 1
+    # 共享的新发现页分类科幻已被主源吸收，两条副源里均不再冗余存储 exploreUrl
+    master4 = get_source_master("book", uid, database_url=db_url)
+    assert master4 is not None
+    assert len(json.loads(master4.master_json["exploreUrl"])) == 5
+    for c in active4:
+        assert c.is_delta is True
+        assert "exploreUrl" not in c.source_json
+        assert "ruleContent" in c.source_json

@@ -582,7 +582,7 @@ def test_merge_queue_diffs_and_site_previews(registry, db_url):
         "exploreUrl": "玄幻::/xuanhuan",
         "ruleExplore": {"bookList": "class.exp", "name": "a@text", "bookUrl": "a@href"},
     }
-    assert registry.ingest([[v1, v2]], origin_label="collect:test") == 1
+    assert registry.ingest([[v1, v2]], origin_label="collect:test", auto_consolidate=False) == 1
     items, total = storage.query_merge_queue("book", database_url=db_url)
     assert total == 1
     uid = items[0]["url_id"]

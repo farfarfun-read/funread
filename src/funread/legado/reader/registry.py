@@ -26,6 +26,8 @@ from .merge import (
     strip_storage_bloat,
 )
 from .storage import (
+    ReaderSourceCandidate,
+    ReaderSourceMaster,
     ReaderSourcePref,
     get_session_factory,
     get_source_json,
@@ -199,20 +201,25 @@ class SourceRegistry:
         *,
         origin_label: str = "collect",
         protect_active: bool = True,
+        auto_consolidate: bool = True,
     ) -> int:
         """Persist rules from downloaded Legado lists using existing source IDs.
 
-        采集后的候选处理遵循两条铁律：
+        采集后的候选处理遵循三条铁律：
         1. L0 语义去重后，同一站点的所有实质不同版本都会保留在 `reader_source_candidates`，
            不再只留 1 条、丢掉其余版本；
         2. 若当前生效规则已人工锁定（`manual_locked`）或近期实测可用（`last_test_ok=True`
-           或有 `last_ok_at` 且 `fail_count==0`），新版本只进候选池等待合并，绝不盲目覆盖。
+           或有 `last_ok_at` 且 `fail_count==0`），新版本只进候选池等待合并，绝不盲目覆盖；
+        3. `auto_consolidate=True`（默认）时，对本次新增候选且命中多候选或已有主源的站点，
+           自动执行纯本地的主源/副源字段收敛（零网络请求）：等价变体当场吸收淘汰，新发现页
+           分类与去广告正则自动并入主源，仅真正的核心规则差异留在冲突队列等待巡检测活。
         """
         with _INGEST_LOCK:
             return self._ingest_locked(
                 payloads,
                 origin_label=origin_label,
                 protect_active=protect_active,
+                auto_consolidate=auto_consolidate,
             )
 
     def _ingest_locked(
@@ -221,8 +228,9 @@ class SourceRegistry:
         *,
         origin_label: str = "collect",
         protect_active: bool = True,
+        auto_consolidate: bool = True,
     ) -> int:
-        from sqlalchemy import select
+        from sqlalchemy import func, select
 
         url_key = "bookSourceUrl" if self.source_type == "book" else "sourceUrl"
         url_map = load_source_detail_url_map(self.source_type, self.database_url)
@@ -298,8 +306,10 @@ class SourceRegistry:
             identity: int(url_map[identity]) for identity in grouped if identity in url_map
         }
 
-        # 读取已有生效规则，判断是否需要保护
+        # 读取已有生效规则、已建主源集合与活跃候选计数，用于保护生效源与避免主源重复快照
         existing_prefs: Dict[int, ReaderSourcePref] = {}
+        existing_masters: set[int] = set()
+        existing_active_counts: Dict[int, int] = {}
         all_ids = list(identity_to_id.values())
         session_factory = get_session_factory(self.database_url)
         with session_factory() as session:
@@ -312,15 +322,34 @@ class SourceRegistry:
                     )
                 ).scalars():
                     existing_prefs[int(pref.url_id)] = pref
+                for mid in session.execute(
+                    select(ReaderSourceMaster.url_id).where(
+                        ReaderSourceMaster.source_type == self.source_type,
+                        ReaderSourceMaster.url_id.in_(chunk),
+                    )
+                ).scalars():
+                    existing_masters.add(int(mid))
+                for uid_val, cnt_val in session.execute(
+                    select(ReaderSourceCandidate.url_id, func.count(ReaderSourceCandidate.id))
+                    .where(
+                        ReaderSourceCandidate.source_type == self.source_type,
+                        ReaderSourceCandidate.url_id.in_(chunk),
+                        ReaderSourceCandidate.status.notin_(("rejected", "merged")),
+                    )
+                    .group_by(ReaderSourceCandidate.url_id)
+                ).all():
+                    existing_active_counts[int(uid_val)] = int(cnt_val)
 
         rows: Dict[int, Dict[str, Any]] = {}
         candidate_records: List[Dict[str, Any]] = []
+        protected_by_uid: Dict[int, bool] = {}
 
         for identity, variants in grouped.items():
             url_id = identity_to_id[identity]
             sorted_variants = sorted(variants.items(), key=lambda kv: kv[1][0], reverse=True)
             best_md5, (_, _, best_source, _) = sorted_variants[0]
             existing = existing_prefs.get(url_id)
+            has_master = url_id in existing_masters
 
             is_protected = bool(
                 protect_active
@@ -332,8 +361,19 @@ class SourceRegistry:
                     or (existing.last_ok_at is not None and int(existing.fail_count or 0) == 0)
                 )
             )
+            protected_by_uid[url_id] = is_protected
+            # 已有主源且启用自动收敛时，禁止用单条新采集的原始规则直接冲掉主源拼装出的生效规则，
+            # 交由随后的 consolidate_site_candidates 将新旧规则安全合并后再回写生效源。
+            skip_raw_pref_overwrite = is_protected or (
+                auto_consolidate and has_master and existing is not None
+            )
 
-            if existing is not None and existing.source_json is not None:
+            # 已有主源且仍有活跃候选时，不再把拼装后的 pref 重复回插为 snapshot:previous 幽灵候选
+            if (
+                existing is not None
+                and existing.source_json is not None
+                and not (has_master and existing_active_counts.get(url_id, 0) > 0)
+            ):
                 prev_cleaned = strip_storage_bloat(existing.source_json)
                 prev_md5 = compute_semantic_md5(prev_cleaned, source_type=self.source_type)
                 try:
@@ -357,7 +397,7 @@ class SourceRegistry:
                     }
                 )
 
-            if not is_protected:
+            if not skip_raw_pref_overwrite:
                 row = self._verdict(url_id, best_source, stats)
                 if row is not None:
                     rows[url_id] = row
@@ -383,7 +423,7 @@ class SourceRegistry:
                         "has_explore": has_explore,
                         "quality_score": quality_score,
                         "status": "promoted"
-                        if (not is_protected and md5 == best_md5)
+                        if (not skip_raw_pref_overwrite and md5 == best_md5)
                         else "pending",
                     }
                 )
@@ -393,11 +433,51 @@ class SourceRegistry:
             upsert_source_prefs(
                 values[start : start + SCAN_BATCH_SIZE], database_url=self.database_url
             )
+        inserted_url_ids: set[int] = set()
         for start in range(0, len(candidate_records), SCAN_BATCH_SIZE):
-            upsert_source_candidates(
+            res = upsert_source_candidates(
                 candidate_records[start : start + SCAN_BATCH_SIZE],
                 database_url=self.database_url,
             )
+            inserted_url_ids.update(int(uid) for uid in res.get("inserted_url_ids", ()))
+
+        # 对本次有新候选写入且存在多候选或已有主源的站点，自动执行纯本地增量收敛
+        if auto_consolidate and inserted_url_ids:
+            to_consolidate: list[int] = []
+            touched_list = sorted(inserted_url_ids)
+            with session_factory() as session:
+                for start in range(0, len(touched_list), 500):
+                    chunk = touched_list[start : start + 500]
+                    for uid_val, cnt_val in session.execute(
+                        select(ReaderSourceCandidate.url_id, func.count(ReaderSourceCandidate.id))
+                        .where(
+                            ReaderSourceCandidate.source_type == self.source_type,
+                            ReaderSourceCandidate.url_id.in_(chunk),
+                            ReaderSourceCandidate.status.notin_(("rejected", "merged")),
+                        )
+                        .group_by(ReaderSourceCandidate.url_id)
+                    ).all():
+                        uid_i = int(uid_val)
+                        if int(cnt_val) >= 2 or uid_i in existing_masters:
+                            to_consolidate.append(uid_i)
+
+            if to_consolidate:
+                from .consolidate import consolidate_site_candidates
+
+                for uid_i in to_consolidate:
+                    try:
+                        consolidate_site_candidates(
+                            self.source_type,
+                            uid_i,
+                            dry_run=False,
+                            apply_to_active=not protected_by_uid.get(uid_i, False),
+                            database_url=self.database_url,
+                        )
+                    except Exception as exc:
+                        logger.warning(
+                            f"Auto-consolidate skipped for {self.source_type}/{uid_i}: {exc}"
+                        )
+
         self.invalidate()
         return len(grouped)
 

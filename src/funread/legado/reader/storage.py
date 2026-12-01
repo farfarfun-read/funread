@@ -1606,13 +1606,14 @@ def list_history(
 def upsert_source_candidates(
     records: List[Dict[str, Any]],
     database_url: Optional[str] = None,
-) -> Dict[str, int]:
+) -> Dict[str, Any]:
     """按 `(source_type, url_id, semantic_md5)` 去重写入候选版本。
 
     已存在的同指纹候选不会重复插入（L0 语义去重），仅在需要时提升 status（如标记为 promoted）。
+    已被主源吸收归档（`merged`）或人工拒绝（`rejected`）的历史指纹不会被误复活为空壳 `promoted`。
     """
     if not records:
-        return {"inserted": 0, "deduplicated": 0}
+        return {"inserted": 0, "deduplicated": 0, "inserted_url_ids": []}
     # 批内先按唯一键去重，防止同一批内两条同指纹互相撞唯一索引
     deduped_batch: dict[tuple[str, int, str], dict[str, Any]] = {}
     for payload in records:
@@ -1627,6 +1628,7 @@ def upsert_source_candidates(
 
     inserted = 0
     deduplicated = len(records) - len(deduped_batch)
+    inserted_url_ids: set[int] = set()
     session_factory = get_session_factory(database_url)
     with session_factory() as session:
         types = {k[0] for k in deduped_batch}
@@ -1650,6 +1652,9 @@ def upsert_source_candidates(
             row = existing.get(key)
             if row is not None:
                 deduplicated += 1
+                # 已归档淘汰（merged，source_json 为空壳 {}）或人工拒绝（rejected）的记录绝不误复活为 promoted
+                if row.status in ("merged", "rejected"):
+                    continue
                 if payload.get("status") == "promoted" and row.status != "promoted":
                     row.status = "promoted"
                 if payload.get("origin_label") and not row.origin_label:
@@ -1671,8 +1676,13 @@ def upsert_source_candidates(
             session.add(row)
             existing[key] = row
             inserted += 1
+            inserted_url_ids.add(key[1])
         session.commit()
-    return {"inserted": inserted, "deduplicated": deduplicated}
+    return {
+        "inserted": inserted,
+        "deduplicated": deduplicated,
+        "inserted_url_ids": sorted(inserted_url_ids),
+    }
 
 
 def list_source_candidates(

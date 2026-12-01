@@ -149,7 +149,7 @@ _NAME_NOISE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(?i)\bby[\s.:：·\-_]*[^\s\[\]()（）【】]+"),
     re.compile(r"(?i)作者[\s.:：·\-_]*[^\s\[\]()（）【】]+"),
     re.compile(
-        r"[\[\(（【](?:自写|自制|修复|修正|优化|精修|发现|精品|书源|去广|纯净|备用|正版|支持正版|需登录|需要?s?vip|vip|api\d*|v\d+(?:\.\d+)?|测试|可用|有效|失效|防盗|官源|直连|满速|双端|手机版|网页版|电脑版|wap|\d{4,8})[\]\)）】]",
+        r"[\[\(（【](?:自写|自制|修复|修正|优化|精修|发现|精品|精选|书源|去广|纯净|备用|正版|支持正版|需登录|需要?s?vip|vip|api\d*|v\d+(?:\.\d+)?|测试|可用|有效|失效|防盗|官源|直连|满速|双端|手机版|网页版|电脑版|wap|\d{4,8})[\]\)）】]",
         re.IGNORECASE,
     ),
     re.compile(r">\s*增加[^\s]+"),
@@ -697,19 +697,34 @@ class _SiteWorkContext:
 
 def _consolidate_name(ctx: _SiteWorkContext) -> FieldConsolidationReport:
     key = ctx.name_key
-    raw_names = [str(d.get(key) or "").strip() for d in ctx.deltas if str(d.get(key) or "").strip()]
-    if ctx.master.get(key):
-        raw_names.append(str(ctx.master[key]).strip())
-    if not raw_names:
+    counts: Counter[str] = Counter()
+    best_rank: dict[str, int] = {}
+
+    master_raw = str(ctx.master.get(key) or "").strip()
+    if master_raw:
+        m_clean = clean_source_name(master_raw)
+        if m_clean:
+            counts[m_clean] += 1
+            best_rank[m_clean] = -1
+
+    for idx, d in enumerate(ctx.deltas):
+        raw = str(d.get(key) or "").strip()
+        if not raw:
+            continue
+        cleaned = clean_source_name(raw)
+        if not cleaned:
+            continue
+        counts[cleaned] += 1
+        if cleaned not in best_rank:
+            best_rank[cleaned] = idx
+
+    if not counts:
         return FieldConsolidationReport(field="name", hoisted=False, cleared_candidates=0)
 
-    cleaned_list = [clean_source_name(n) for n in raw_names]
-    cleaned_list = [n for n in cleaned_list if n]
-    counts = Counter(cleaned_list)
-    # 频次最高优先，平手时优先长度 >= 2 的最短干净名
+    # 频次最高优先，平手时优先长度 >= 2 且来自最高优先级（已晋升/主源/高质量）候选的干净名
     best_name = sorted(
         counts.keys(),
-        key=lambda n: (-counts[n], 0 if len(n) >= 2 else 1, len(n), n),
+        key=lambda n: (-counts[n], 0 if len(n) >= 2 else 1, best_rank[n], len(n), n),
     )[0]
     ctx.master[key] = best_name
     ctx.consolidated_fields.add(key)
@@ -1154,6 +1169,32 @@ def _consolidate_explore(ctx: _SiteWorkContext) -> tuple[FieldConsolidationRepor
                     detail="无静态发现页条目" if not dominant_re_sig else "已上提公共 ruleExplore",
                 ),
                 0,
+            )
+
+        # 单条纯裸路径发现页（如 `/browse`，无 `::`/换行/`&&`）直接原样上提主源，避免包成 JSON 数组反而膨胀体积
+        if (
+            len(compat_explores) == 1
+            and "::" not in compat_explores[0]
+            and "\n" not in compat_explores[0]
+            and "&&" not in compat_explores[0]
+            and not compat_explores[0].startswith("[")
+            and not _is_dynamic_explore_url(compat_explores[0])
+        ):
+            ctx.master[exp_key] = compat_explores[0]
+            ctx.master["enabledExplore"] = True
+            ctx.consolidated_fields.add(exp_key)
+            for idx in compat_indices:
+                if exp_key in ctx.deltas[idx]:
+                    ctx.deltas[idx].pop(exp_key, None)
+                    cleared += 1
+            return (
+                FieldConsolidationReport(
+                    field="explore",
+                    hoisted=True,
+                    cleared_candidates=cleared,
+                    detail="单条裸 URL 发现页直接上提主源",
+                ),
+                1,
             )
 
         # 尝试将所有兼容静态 exploreUrl 统一转为标准 JSON 数组并集去重
