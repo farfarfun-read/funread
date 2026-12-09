@@ -21,6 +21,14 @@ from sqlalchemy import Text, cast, func, select
 
 from funread.base import config
 
+from ...reader.source_groups import (
+    GROUP_FIELDS,
+    PLATFORM_GROUPS,
+    backfill_source_groups,
+    platform_group_checks,
+    source_group_names,
+)
+
 if TYPE_CHECKING:
     from ...reader.storage import ReaderSourcePref
 
@@ -171,7 +179,6 @@ class BucketSpec:
     subpath: str
     title: str
     description: str
-    group_tag: str
     icon_asset: str
 
 
@@ -182,7 +189,6 @@ BUCKET_SPECS: tuple[BucketSpec, ...] = (
         subpath="book/verified",
         title="精选实测书源",
         description="全部通过 B 端全链路实测（搜索→详情→目录→正文），优先推荐导入",
-        group_tag="FunRead·精选",
         icon_asset="assets/book-verified.svg",
     ),
     BucketSpec(
@@ -191,7 +197,6 @@ BUCKET_SPECS: tuple[BucketSpec, ...] = (
         subpath="book/locked",
         title="人工精修锁定书源",
         description="经 B 端合并中心人工审核并锁定防覆盖的稳定精品书源",
-        group_tag="FunRead·精修",
         icon_asset="assets/book-locked.svg",
     ),
     BucketSpec(
@@ -200,7 +205,6 @@ BUCKET_SPECS: tuple[BucketSpec, ...] = (
         subpath="book/explore",
         title="可发现 / 分类浏览书源",
         description="内置榜单与分类发现规则，适合在「发现」页直接淘书",
-        group_tag="FunRead·发现",
         icon_asset="assets/book-explore.svg",
     ),
     BucketSpec(
@@ -208,8 +212,7 @@ BUCKET_SPECS: tuple[BucketSpec, ...] = (
         source_type="book",
         subpath="book/all",
         title="全量启用书源",
-        description="B 端源池全部已启用书源，按综合质量分与实测表现降序排列",
-        group_tag="FunRead·书源",
+        description="B 端源池全部已启用书源，按综合质量分降序排列",
         icon_asset="assets/book-all.svg",
     ),
     BucketSpec(
@@ -218,7 +221,14 @@ BUCKET_SPECS: tuple[BucketSpec, ...] = (
         subpath="rss/verified",
         title="精选实测订阅源",
         description="通过 B 端实测校验的资讯 / 轻阅读 RSS 订阅源",
-        group_tag="FunRead·精选订阅",
+        icon_asset="assets/rss.svg",
+    ),
+    BucketSpec(
+        key="rss_locked",
+        source_type="rss",
+        subpath="rss/locked",
+        title="人工精修订阅源",
+        description="经人工审核并锁定的启用订阅源",
         icon_asset="assets/rss.svg",
     ),
     BucketSpec(
@@ -226,8 +236,7 @@ BUCKET_SPECS: tuple[BucketSpec, ...] = (
         source_type="rss",
         subpath="rss/all",
         title="全量启用订阅源",
-        description="B 端源池全部已启用 RSS 订阅源，按质量与稳定性降序排列",
-        group_tag="FunRead·订阅",
+        description="B 端源池全部已启用 RSS 订阅源，按平台实测优先级排列",
         icon_asset="assets/rss.svg",
     ),
 )
@@ -276,45 +285,6 @@ class SnapshotBundle:
         return root
 
 
-def _pref_rank_key(pref: ReaderSourcePref) -> tuple[Any, ...]:
-    """综合排序键：人工锁定 > 实测通过 > 完整非 JS > 测试通过率 > 人工权重 > ID。"""
-    test_count = int(pref.test_count or 0)
-    test_ok = int(pref.test_ok_count or 0)
-    pass_rate = (test_ok / test_count) if test_count > 0 else -1.0
-    last_ok_ts = pref.last_ok_at.timestamp() if pref.last_ok_at else 0.0
-    return (
-        0 if pref.manual_locked else 1,
-        0 if pref.last_test_ok is True else (1 if pref.last_test_ok is None else 2),
-        0 if (pref.is_complete and not pref.needs_js) else (1 if pref.is_complete else 2),
-        -pass_rate,
-        -int(pref.weight or 0),
-        int(pref.fail_count or 0),
-        -last_ok_ts,
-        int(pref.url_id),
-    )
-
-
-def _sanitize_export_rule(
-    raw: dict[str, Any],
-    *,
-    source_type: str,
-    group_tag: str,
-) -> dict[str, Any]:
-    """清洗并标准化导出的单条 Legado 规则，避免无意义时间戳造成 SHA256 抖动。"""
-    from ...reader.merge import strip_storage_bloat
-
-    cleaned = strip_storage_bloat(copy.deepcopy(raw))
-    # 移除高频变化但无执行意义的字段，保证未改动分片的 SHA256 稳定幂等
-    cleaned.pop("lastUpdateTime", None)
-    group_key = "bookSourceGroup" if source_type == "book" else "sourceGroup"
-    existing_group = str(cleaned.get(group_key) or "").strip()
-    if not existing_group:
-        cleaned[group_key] = group_tag
-    elif group_tag not in existing_group:
-        cleaned[group_key] = f"{group_tag},{existing_group}"
-    return cleaned
-
-
 def _split_into_parts(
     rules: list[dict[str, Any]],
     *,
@@ -354,15 +324,17 @@ def _split_into_parts(
 
 
 def _load_enabled_prefs(database_url: Optional[str] = None) -> list[ReaderSourcePref]:
-    from ...reader.storage import ReaderSourcePref, get_session_factory
+    from ...reader.storage import ReaderSourcePref, get_session_factory, source_rank_order
 
     with get_session_factory(database_url)() as session:
         rows = (
             session.execute(
-                select(ReaderSourcePref).where(
+                select(ReaderSourcePref)
+                .where(
                     ReaderSourcePref.enabled.is_(True),
                     ReaderSourcePref.source_json.is_not(None),
                 )
+                .order_by(*source_rank_order())
             )
             .scalars()
             .all()
@@ -376,21 +348,12 @@ def _select_bucket_prefs(
     *,
     exclude_failed: bool = True,
 ) -> list[ReaderSourcePref]:
-    matched: list[ReaderSourcePref] = []
-    for pref in prefs:
-        if pref.source_type != spec.source_type:
-            continue
-        if exclude_failed and pref.last_test_ok is False and not pref.manual_locked:
-            continue
-        if spec.key.endswith("_verified") and pref.last_test_ok is not True:
-            continue
-        if spec.key == "book_locked" and not pref.manual_locked:
-            continue
-        if spec.key == "book_explore" and not pref.has_explore:
-            continue
-        matched.append(pref)
-    matched.sort(key=_pref_rank_key)
-    return matched
+    return [
+        pref
+        for pref in prefs
+        if pref.source_type == spec.source_type
+        and platform_group_checks(pref, spec.source_type, exclude_failed=exclude_failed)[spec.key]
+    ]
 
 
 def _estimate_parts_from_sizes(
@@ -435,7 +398,7 @@ def _load_enabled_pref_sizes(
     """仅查轻量元数据列与 DB 端 JSON 字节长度，预览阶段零 `source_json` / `last_error` 跨网传输。"""
     from sqlalchemy.orm import load_only
 
-    from ...reader.storage import ReaderSourcePref, get_session_factory
+    from ...reader.storage import ReaderSourcePref, get_session_factory, source_rank_order
 
     session_factory = get_session_factory(database_url)
     with session_factory() as session:
@@ -450,6 +413,7 @@ def _load_enabled_pref_sizes(
                 load_only(
                     ReaderSourcePref.source_type,
                     ReaderSourcePref.url_id,
+                    ReaderSourcePref.enabled,
                     ReaderSourcePref.manual_locked,
                     ReaderSourcePref.last_test_ok,
                     ReaderSourcePref.is_complete,
@@ -466,6 +430,7 @@ def _load_enabled_pref_sizes(
                 ReaderSourcePref.enabled.is_(True),
                 ReaderSourcePref.source_json.is_not(None),
             )
+            .order_by(*source_rank_order())
         ).all()
     return [(pref, int(sz or 0)) for pref, sz in rows]
 
@@ -542,7 +507,14 @@ def build_publish_snapshot(
     generated_at = ts.strftime("%Y-%m-%d %H:%M UTC")
     base_url = cfg.pages_base_url
 
+    from ...reader.storage import get_session_factory
+
+    backfill_source_groups(database_url)
     prefs = _load_enabled_prefs(database_url=database_url)
+    with get_session_factory(database_url)() as session:
+        content_groups = {
+            source_type: source_group_names(session, source_type) for source_type in GROUP_FIELDS
+        }
     total_book = sum(1 for p in prefs if p.source_type == "book")
     total_rss = sum(1 for p in prefs if p.source_type == "rss")
 
@@ -570,17 +542,17 @@ def build_publish_snapshot(
             cleaned.pop("lastUpdateTime", None)
             base_clean_cache[cache_key] = cleaned
             base_clean = cleaned
-        # 仅浅拷贝顶层字典来写分桶专属 group_tag 与质量排序号，避免深拷贝整棵规则树
+        # 仅浅拷贝顶层字典来写平台分组与排序号，避免深拷贝整棵规则树
         rule = dict(base_clean)
-        # 按发布中心质量排名重写正整数 customOrder（1..N），防止第三方野生源自带极端负数
+        # 按平台实测排名重写正整数 customOrder（1..N），防止第三方野生源自带极端负数
         # customOrder（如 -10106724）在 Legado / FunRead App 中反超「FunRead 源中心」置顶位
         rule["customOrder"] = int(custom_order)
-        group_key = "bookSourceGroup" if spec.source_type == "book" else "sourceGroup"
-        existing_group = str(rule.get(group_key) or "").strip()
-        if not existing_group:
-            rule[group_key] = spec.group_tag
-        elif spec.group_tag not in existing_group:
-            rule[group_key] = f"{spec.group_tag},{existing_group}"
+        checks = platform_group_checks(pref, spec.source_type, exclude_failed=exclude_failed)
+        group_tags = [
+            PLATFORM_GROUPS[spec.source_type][key][0] for key, matched in checks.items() if matched
+        ]
+        names = content_groups[spec.source_type].get(pref.url_id, ())
+        rule[GROUP_FIELDS[spec.source_type]] = ",".join([*group_tags, *names])
         return rule
 
     for spec in BUCKET_SPECS:
@@ -685,6 +657,7 @@ def build_publish_snapshot(
         ("book_explore", "发现书源", "catalogs/book-explore.json"),
         ("book_all", "全量书源", "catalogs/book-all.json"),
         ("rss_verified", "精选订阅", "catalogs/rss-verified.json"),
+        ("rss_locked", "精修订阅", "catalogs/rss-locked.json"),
         ("rss_all", "全量订阅", "catalogs/rss-all.json"),
     )
     for key, _tab_label, rel_path in catalog_routes:

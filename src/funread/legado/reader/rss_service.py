@@ -33,6 +33,12 @@ from ..engine import (
 from ..net import RequestsFetcher
 from . import storage
 from .registry import SourceRegistry
+from .source_groups import (
+    PLATFORM_GROUPS,
+    backfill_source_groups,
+    platform_group_checks,
+    source_group_names,
+)
 
 logger = getLogger("funread")
 
@@ -87,8 +93,12 @@ class RssService:
             and not pref.needs_js
             and (not keyword or keyword in (pref.name or "").lower())
         ]
+        visible = matches[offset : offset + limit]
+        backfill_source_groups(self.database_url)
+        with storage.get_session_factory(self.database_url)() as session:
+            groups = source_group_names(session, "rss", [pref.url_id for pref in visible])
         items: List[Dict[str, Any]] = []
-        for pref in matches[offset : offset + limit]:
+        for pref in visible:
             spec = self.registry.load_spec(int(pref.url_id))
             if spec is None or not spec.is_complete or spec.is_web_view or spec.needs_js():
                 continue
@@ -97,7 +107,16 @@ class RssService:
                     "url_id": int(pref.url_id),
                     "name": pref.name or "",
                     "needs_js": bool(pref.needs_js),
-                    "group": spec.group,
+                    "group": ",".join(
+                        [
+                            *groups.get(pref.url_id, ()),
+                            *(
+                                PLATFORM_GROUPS["rss"][key][0]
+                                for key, matched in platform_group_checks(pref, "rss").items()
+                                if matched
+                            ),
+                        ]
+                    ),
                     "icon": spec.icon,
                     "categories": [kind.name for kind in spec.rss_categories],
                 }
@@ -107,21 +126,11 @@ class RssService:
     # ------------------------------------------------------------------ 订阅
 
     def _record_usage(self, row, ok: bool, error: str = "") -> None:
-        """把一次真实抓取计进这个源的成功率样本。
-
-        只记归档源：自填 feed 不在候选池里，没有 `reader_source_prefs` 行，也就
-        无所谓排序。
-
-        用 `record_source_test` 而不是 `record_source_result`，因为要的是**可比的
-        累计样本**。两者并存：那个管「连续失败就停用」，这个管排序权重。
-
-        「成功」的判据和主动测试保持一致 —— 解析出条目才算。HTTP 200 不算：源站
-        挂掉后常见的表现就是回一个 200 的错误页。
-        """
+        """和书源一致，读者实跑单独记录，平台成功率只累加主动测试。"""
         if row.kind != KIND_LEGADO or not row.url_id:
             return
         try:
-            storage.record_source_test(
+            storage.record_source_result(
                 "rss",
                 int(row.url_id),
                 ok=ok,

@@ -95,7 +95,7 @@ class ReaderBase(DeclarativeBase):
 
 
 #: 当前阅读端 schema 版本号，配合 `ReaderSchemaVersion` 追踪迁移历史。
-READER_SCHEMA_VERSION = 4
+READER_SCHEMA_VERSION = 5
 
 
 class ReaderSchemaVersion(ReaderBase):
@@ -131,6 +131,9 @@ class ReaderSourcePref(ReaderBase):
     url_id: Mapped[int] = mapped_column(Integer, primary_key=True)
     name: Mapped[str] = mapped_column(String(255), nullable=False, default="")
     source_json: Mapped[Optional[dict[str, Any]]] = mapped_column(JSON, nullable=True)
+    groups_initialized: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=text("false"), nullable=False
+    )
     enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, index=True)
     enabled_override: Mapped[Optional[bool]] = mapped_column(Boolean, nullable=True)
     weight: Mapped[int] = mapped_column(Integer, nullable=False, default=0, index=True)
@@ -419,6 +422,7 @@ _ADDED_COLUMNS = {
         ("last_test_at", "TIMESTAMP NULL"),
         ("last_test_ok", "BOOLEAN NULL"),
         ("manual_locked", "BOOLEAN NOT NULL DEFAULT FALSE"),
+        ("groups_initialized", "BOOLEAN NOT NULL DEFAULT FALSE"),
     ],
     "reader_source_candidates": [
         ("is_delta", "BOOLEAN NOT NULL DEFAULT FALSE"),
@@ -514,6 +518,8 @@ def _migrate_user_scope(engine) -> None:
 
 def _record_schema_version(engine) -> None:
     """记录当前已落地的 schema 版本（幂等）。"""
+    from .source_groups import seed_source_groups
+
     factory = sessionmaker(bind=engine, expire_on_commit=False)
     with factory() as session:
         existing = session.get(ReaderSchemaVersion, READER_SCHEMA_VERSION)
@@ -521,9 +527,10 @@ def _record_schema_version(engine) -> None:
             session.add(
                 ReaderSchemaVersion(
                     version=READER_SCHEMA_VERSION,
-                    description="user_scope + added columns + pool sql pushdown + candidate merge",
+                    description="managed source groups",
                 )
             )
+            seed_source_groups(session)
             session.commit()
 
 
@@ -578,6 +585,7 @@ def _is_schema_current(engine) -> bool:
 
 def init_reader_db(database_url: Optional[str] = None) -> None:
     from ..manage.source.storage import is_sqlite_url
+    from . import source_groups as _source_groups  # noqa: F401 — register group tables
 
     with _DB_INIT_LOCK:
         engine = _get_engine(database_url)
@@ -742,22 +750,9 @@ def list_source_prefs(
     explore_only: bool = False,
     with_rules_only: bool = False,
     database_url: Optional[str] = None,
+    group_filter=None,
 ) -> List[ReaderSourcePref]:
-    """按「测试成功率高的优先，其次真跑通过的、失败少的、权重高的」列出源。
-
-    排序顺序就是选源策略的全部 —— 聚合搜索只取前 N 个，排错了等于没过滤。
-
-    第一键是**主动测试的成功率**（`test_ok_count / test_count`）。采集侧的
-    `status==2` 只说明某次 GET 过站点首页，拿它当「能读」的依据会得到个位数
-    百分比的命中率；真正可信的信号是自己反复测出来的通过率。
-
-    没测过的源算 0.5 —— 不是 0。算 0 会把它们压到「测过且全失败」的源下面，
-    而那些源是已知不能用的，新源至少还是未知；算 1 又会让没测过的霸占前排，
-    测试就白做了。0.5 让「测出来比一半强」的排到未知前面，反之沉下去。
-
-    后面三键维持原样，作为同分时的细分：实跑成功过的优先、失败少的优先、
-    权重高的优先。
-    """
+    """按平台实测优先级列出书源或订阅源。"""
     session_factory = get_session_factory(database_url)
     with session_factory() as session:
         stmt = (
@@ -771,24 +766,27 @@ def list_source_prefs(
             stmt = stmt.where(ReaderSourcePref.has_explore.is_(True))
         if with_rules_only:
             stmt = stmt.where(ReaderSourcePref.source_json.is_not(None))
-        #  整数除法会把 7/10 算成 0，必须先转浮点再除
-        success_rate = case(
-            (
-                ReaderSourcePref.test_count > 0,
-                cast(ReaderSourcePref.test_ok_count, Float) / ReaderSourcePref.test_count,
-            ),
-            else_=0.5,
-        )
-        stmt = stmt.order_by(
-            success_rate.desc(),
-            ReaderSourcePref.last_ok_at.is_(None).asc(),
-            ReaderSourcePref.fail_count.asc(),
-            ReaderSourcePref.weight.desc(),
-            ReaderSourcePref.url_id.asc(),
-        )
+        if group_filter is not None:
+            stmt = stmt.where(group_filter)
+        stmt = stmt.order_by(*source_rank_order())
         if limit is not None:
             stmt = stmt.limit(int(limit))
         return list(session.execute(stmt).scalars().all())
+
+
+def source_rank_order():
+    """未测从 50% 起步，平滑样本数过少造成的极端成功率。"""
+    pref = ReaderSourcePref
+    score = cast(pref.test_ok_count + 1, Float) / (pref.test_count + 2)
+    return (
+        score.desc(),
+        case((pref.last_test_ok.is_(True), 0), (pref.last_test_ok.is_(None), 1), else_=2),
+        pref.test_count.desc(),
+        pref.last_ok_at.is_(None).asc(),
+        pref.fail_count.asc(),
+        pref.weight.desc(),
+        pref.url_id.asc(),
+    )
 
 
 def summarize_source_prefs(
@@ -857,6 +855,7 @@ def query_source_prefs(
     limit: int = 50,
     offset: int = 0,
     database_url: Optional[str] = None,
+    group_filter=None,
 ) -> tuple[List[ReaderSourcePref], int]:
     """候选源池 SQL 下推分页查询：筛条件、排序与分页全部进 SQL。
 
@@ -865,6 +864,8 @@ def query_source_prefs(
     session_factory = get_session_factory(database_url)
     with session_factory() as session:
         filters = [ReaderSourcePref.source_type == source_type]
+        if group_filter is not None:
+            filters.append(group_filter)
         keyword = (q or "").strip()
         if keyword:
             filters.append(ReaderSourcePref.name.contains(keyword))
@@ -888,20 +889,7 @@ def query_source_prefs(
         stmt = select(ReaderSourcePref).options(defer(ReaderSourcePref.source_json)).where(*filters)
 
         if sort == "rank":
-            rank_rate = case(
-                (
-                    ReaderSourcePref.test_count > 0,
-                    cast(ReaderSourcePref.test_ok_count, Float) / ReaderSourcePref.test_count,
-                ),
-                else_=0.5,
-            )
-            stmt = stmt.order_by(
-                rank_rate.desc(),
-                ReaderSourcePref.last_ok_at.is_(None).asc(),
-                ReaderSourcePref.fail_count.asc(),
-                ReaderSourcePref.weight.desc(),
-                ReaderSourcePref.url_id.asc(),
-            )
+            stmt = stmt.order_by(*source_rank_order())
         else:
             field, direction = sort.rsplit("_", 1)
             desc_order = direction == "desc"
@@ -1014,26 +1002,32 @@ def record_source_test(
     """
     session_factory = get_session_factory(database_url)
     with session_factory() as session:
-        row = session.execute(
-            select(ReaderSourcePref)
-            .options(defer(ReaderSourcePref.source_json))
-            .where(
-                ReaderSourcePref.source_type == source_type,
-                ReaderSourcePref.url_id == int(url_id),
-            )
-        ).scalar_one_or_none()
-        if row is None:
-            row = ReaderSourcePref(source_type=source_type, url_id=int(url_id))
-            session.add(row)
-        row.test_count = int(row.test_count or 0) + 1
-        row.last_test_at = utcnow()
-        row.last_test_ok = ok
+        now = utcnow()
+        fields = {
+            "last_test_at": now,
+            "last_test_ok": ok,
+            "last_error": None if ok else (error or "")[:1024] or None,
+        }
         if ok:
-            row.test_ok_count = int(row.test_ok_count or 0) + 1
-            row.last_ok_at = row.last_test_at
-            row.last_error = None
-        else:
-            row.last_error = (error or "")[:1024] or None
+            fields["last_ok_at"] = now
+        pref = ReaderSourcePref
+        changed = session.execute(
+            update(pref)
+            .where(pref.source_type == source_type, pref.url_id == int(url_id))
+            .values(
+                test_count=pref.test_count + 1, test_ok_count=pref.test_ok_count + int(ok), **fields
+            )
+        )
+        if changed.rowcount == 0:
+            session.add(
+                pref(
+                    source_type=source_type,
+                    url_id=int(url_id),
+                    test_count=1,
+                    test_ok_count=int(ok),
+                    **fields,
+                )
+            )
         session.commit()
 
 

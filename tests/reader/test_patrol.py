@@ -78,6 +78,30 @@ def test_patrol_source_pool_concurrent_probe_and_auto_disable(tmp_path, db_url, 
     assert after[prefs[2].url_id].enabled is True
 
 
+def test_patrol_reserves_room_for_retesting_while_new_sources_remain(db_url, monkeypatch):
+    seeds = [
+        {"source_type": "book", "url_id": uid, "source_json": _book(uid)} for uid in range(1, 9)
+    ]
+    storage.upsert_source_prefs(seeds, database_url=db_url)
+    storage.record_source_test("book", 8, ok=True, database_url=db_url)
+    storage.record_source_test("book", 7, ok=True, database_url=db_url)
+    monkeypatch.setattr(
+        patrol,
+        "probe_source_rules",
+        lambda *args, **kwargs: CandidateProbeResult(ok=True, stage="content", elapsed_ms=1),
+    )
+
+    report = patrol_source_pool(
+        "book", limit=5, workers=1, untested_only=False, database_url=db_url
+    )
+    rows = {
+        row.url_id: row.test_count for row in storage.list_source_prefs("book", database_url=db_url)
+    }
+
+    assert report.passed == 5
+    assert [rows[uid] for uid in range(1, 9)] == [1, 1, 1, 1, 0, 0, 1, 2]
+
+
 def test_patrol_conflict_sites_races_promotes_winner_and_rejects_loser(
     tmp_path, db_url, monkeypatch
 ):

@@ -68,10 +68,7 @@ SWITCH_ENOUGH_HITS = 20
 SEARCH_TIMEOUT = (6, 12)
 DETAIL_TIMEOUT = (10, 20)
 
-#: 书源可用性探测用的固定关键词。固定才可比 —— 每个源换一个词的话，测出来的
-#: 差异分不清是源的问题还是词的问题。「我的」在中文书名里极常见，搜不到基本
-#: 就是源本身坏了，而不是这个库里真没有匹配的书。
-PROBE_KEYWORD = "我的"
+PROBE_KEYWORD = "斗破"
 
 #  批量下载的节流间隔（秒）。串行 + 停顿，别把人家站点打挂。
 DOWNLOAD_INTERVAL = 0.5
@@ -235,8 +232,7 @@ class ReaderService:
         2. 墙钟超过 `budget` —— 把已有结果返回，不报错；
         3. 试过的源达到 `max_sources`，或候选池本来就搜完了。
 
-        候选池的顺序是「实跑成功过的排最前」（见 `list_source_prefs` 的 ORDER BY），
-        所以用得越久，前几个候选源的命中率越高。
+        候选池按平台实测优先级派发（见 `source_rank_order`），同一本书的来源也按派发顺序排列。
 
         ## 统计字段
 
@@ -262,7 +258,7 @@ class ReaderService:
             return {"items": [], "total": 0, **stats}
 
         aggregated: Dict[str, AggregatedBook] = {}
-        order: List[str] = []
+        source_ranks: dict[int, int] = {}
         started = time.monotonic()
         deadline = started + max(0.0, budget)
         pool = self.registry.iter_candidates()
@@ -299,6 +295,7 @@ class ReaderService:
                     if item is None:
                         pool_exhausted = True
                         break
+                    source_ranks[item[0]] = stats["sources_tried"]
                     pending.add(executor.submit(_search_one, item))
                     stats["sources_tried"] += 1
                     stats["waves"] = (stats["sources_tried"] - 1) // wave_size + 1
@@ -338,7 +335,6 @@ class ReaderService:
                                 aggregated[key].merge(book, url_id)
                             else:
                                 aggregated[key] = AggregatedBook(book, url_id)
-                                order.append(key)
                 if stats["hits"] >= enough_hits:
                     stopped_by = "enough"
                     break
@@ -348,8 +344,10 @@ class ReaderService:
 
         stats["elapsed"] = round(time.monotonic() - started, 2)
         stats["stopped_by"] = stopped_by
-        results = [aggregated[key] for key in order]
-        results.sort(key=lambda item: len(item.sources), reverse=True)
+        results = list(aggregated.values())
+        for item in results:
+            item.sources.sort(key=lambda source: source_ranks[source[0]])
+        results.sort(key=lambda item: (-len(item.sources), source_ranks[item.sources[0][0]]))
         items = [item.to_dict() for item in results]
         return {"items": items, "total": len(items), **stats}
 
@@ -365,36 +363,15 @@ class ReaderService:
     # ------------------------------------------------------------------ 可用性测试
 
     def test_source(self, url_id: int) -> tuple[bool, str]:
-        """测一个书源：拿固定关键词搜一次，**搜出书**才算成功。
+        """与定时巡检使用同一套全链路判据。"""
+        from .merge import probe_source_rules
 
-        关键词固定成 `PROBE_KEYWORD`，因为成功率要在源之间可比 —— 每个源换一个词
-        的话，测出来的差异分不清是源的问题还是词的问题。选「我的」是因为它在中文
-        书名里极常见，搜不到基本就是源本身的问题，而不是这个库里真没有匹配的书。
-
-        判据是「有没有解析出书目」而不是「HTTP 有没有 200」：源站挂掉后常见的表现
-        是返回一个 200 的首页或错误页，照样 GET 得通。采集侧的 `status==2` 就是这
-        么来的，实测 100 个标可用的源只有 21 个真能搜出东西。
-
-        **不复用 `_run`**：那个会把失败写进 `fail_count`，而批量测试会把所有源跑
-        一遍，让实跑失败计数集体虚高、还可能触发自动停用。测试的成败只进
-        `test_count`/`test_ok_count`，由调用方记。
-        """
         spec = self.registry.load_spec(int(url_id))
         if spec is None:
-            return False, "归档里找不到这个源（文件可能已被清理）"
-        try:
-            with self.fetcher_factory(timeout=SEARCH_TIMEOUT) as fetcher:
-                engine = BookSourceEngine(spec, fetcher, allow_web_view=self.allow_web_view)
-                books = engine.search(PROBE_KEYWORD)
-            if not books:
-                return False, f"搜「{PROBE_KEYWORD}」成功但没有解析出书目"
-            return True, ""
-        except (JsNotSupportedError, UnsupportedFeatureError) as exc:
-            #  结构性不支持，重试多少次都一样。照样记失败：成功率要反映「现在能不
-            #  能用」，而不是「是不是我们的锅」。
-            return False, f"{type(exc).__name__}: {exc}"[:500]
-        except Exception as exc:  # noqa: BLE001 — 网络层什么都可能抛，一律记失败
-            return False, f"{type(exc).__name__}: {exc}"[:500]
+            return False, "找不到这个源的规则"
+        with self.fetcher_factory(timeout=SEARCH_TIMEOUT) as fetcher:
+            result = probe_source_rules(spec.raw, keyword=PROBE_KEYWORD, fetcher=fetcher)
+        return result.ok, result.error
 
     # ------------------------------------------------------------------ 发现
 

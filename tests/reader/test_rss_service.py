@@ -110,7 +110,7 @@ def test_available_sources_lists_only_usable_ones(service):
 
 def test_available_sources_includes_group_icon_and_categories(service):
     item = service.available_sources()["items"][0]
-    assert item["group"] == "科技"
+    assert item["group"] == "科技与工具,FunRead·订阅"
     assert item["icon"] == f"{SOURCE_BASE}/icon.png"
     assert item["categories"] == ["头条", "科技"]
 

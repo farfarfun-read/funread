@@ -109,7 +109,7 @@ def patrol_source_pool(
     database_url: Optional[str] = None,
     on_progress: Optional[Callable[[int, int, PatrolPoolReport], None]] = None,
 ) -> PatrolPoolReport:
-    """按域名限速并发巡检测活源池（优先未测源，其次最久未测源）。"""
+    """每批优先测新源，开启复巡时为最久未测的已测源预留约两成名额。"""
     t0 = time.monotonic()
     report = PatrolPoolReport(source_type=source_type)
     session_factory = get_session_factory(database_url)
@@ -132,11 +132,24 @@ def patrol_source_pool(
                 ReaderSourcePref.last_test_at.asc(),
                 ReaderSourcePref.url_id.asc(),
             )
-            .limit(max(1, int(limit)))
         )
+        capacity = max(1, int(limit))
         if untested_only:
-            stmt = stmt.where(ReaderSourcePref.last_test_ok.is_(None))
-        rows = list(session.execute(stmt).all())
+            rows = session.execute(
+                stmt.where(ReaderSourcePref.last_test_at.is_(None)).limit(capacity)
+            ).all()
+        else:
+            revisits = session.execute(
+                stmt.where(ReaderSourcePref.last_test_at.is_not(None)).limit(capacity // 5)
+            ).all()
+            rows = (
+                revisits
+                + session.execute(
+                    stmt.where(
+                        ReaderSourcePref.url_id.not_in([row.url_id for row in revisits])
+                    ).limit(capacity - len(revisits))
+                ).all()
+            )
 
     if not rows:
         report.elapsed_s = round(time.monotonic() - t0, 2)
