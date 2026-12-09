@@ -167,6 +167,45 @@ def test_build_and_preview_publish_snapshot(tmp_path: Path):
     assert (out_dir / "manifest.json").is_file()
 
 
+def test_publish_android_compatible_content_rules(tmp_path: Path):
+    db_url = f"sqlite:///{tmp_path / 'legacy.db'}"
+    script = "<js>\nresult = result.trim();\n</js>"
+    legacy_options = {"nextContentUrl": "a.next@href", "replaceRegex": "广告", "imageStyle": "FULL"}
+    content = {"content": "#chapter@text", "nextContentUrl": "#next@href"}
+    legacy = {**_book_rule(1), "ruleContent": script, **legacy_options}
+    serialized = {**_book_rule(2), "ruleContent": json.dumps(content), "nextContentUrl": "old"}
+    modern = {**_book_rule(3), "ruleContent": content}
+    lenient = {**_book_rule(4), "ruleContent": "{content: 'article@text'}"}
+    template = {**_book_rule(5), "ruleContent": "{{result}}"}
+    rss = {**_rss_rule(1), "ruleContent": "article@html"}
+    storage.upsert_source_prefs(
+        [
+            {"source_type": kind, "url_id": idx, "source_json": raw}
+            for kind, idx, raw in [
+                ("book", 1, legacy),
+                ("book", 2, serialized),
+                ("book", 3, modern),
+                ("book", 4, lenient),
+                ("book", 5, template),
+                ("rss", 1, rss),
+            ]
+        ],
+        database_url=db_url,
+    )
+
+    bundle = build_publish_snapshot(database_url=db_url, publish_config=PublishConfig())
+    books = json.loads(bundle.files["book/all/part-001.json"])
+    assert [book["ruleContent"] for book in books] == [
+        {"content": script, **legacy_options},
+        content,
+        content,
+        lenient["ruleContent"],
+        {"content": template["ruleContent"]},
+    ]
+    assert json.loads(bundle.files["rss/all/part-001.json"])[0]["ruleContent"] == "article@html"
+    assert storage.get_source_json("book", 1, db_url) == legacy
+
+
 class _FakeDrive:
     def __init__(self, legacy_tree: dict[str, tuple[list[dict], list[dict]]] | None = None):
         self.uploads: list[tuple[str, bytes]] = []

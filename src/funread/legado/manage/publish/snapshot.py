@@ -489,6 +489,26 @@ def _sha256_hex(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _normalize_book_content_rule(book: dict[str, Any]) -> None:
+    raw = book.get("ruleContent")
+    if not isinstance(raw, str):
+        return
+    text = raw.strip()
+    if text in ("", "null"):
+        return
+    rule = {"content": raw}
+    if text.startswith("{") and text.endswith("}") and not text.startswith("{{"):
+        try:
+            rule = json.loads(text)
+        except json.JSONDecodeError:
+            # Gson 也接受单引号或键无引号的对象，将原文交给 App 处理。
+            return
+    for key in ("nextContentUrl", "replaceRegex", "imageStyle"):
+        if isinstance(book.get(key), str):
+            rule.setdefault(key, book[key])
+    book["ruleContent"] = rule
+
+
 def build_publish_snapshot(
     *,
     database_url: Optional[str] = None,
@@ -540,6 +560,8 @@ def build_publish_snapshot(
         if base_clean is None:
             cleaned = strip_storage_bloat(copy.deepcopy(pref.source_json))
             cleaned.pop("lastUpdateTime", None)
+            if spec.source_type == "book":
+                _normalize_book_content_rule(cleaned)
             base_clean_cache[cache_key] = cleaned
             base_clean = cleaned
         # 仅浅拷贝顶层字典来写平台分组与排序号，避免深拷贝整棵规则树
